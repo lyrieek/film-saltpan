@@ -104,8 +104,8 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                     )}
                     <span className="text-[13px] font-medium text-white truncate">
                       {job.options.codec.toUpperCase()} ·{' '}
-                      {(job.options.container || (job.options.codec === 'vp9' ? 'webm' : 'mp4')).toUpperCase()} · CRF{' '}
-                      {job.options.crf}
+                      {(job.options.container || (job.options.codec === 'vp9' ? 'webm' : 'mp4')).toUpperCase()} ·{' '}
+                      {job.encoderInfo?.isHardware ? 'CQ' : 'CRF'} {job.options.crf}
                       {job.options.resolution !== 'original' ? ` · ${job.options.resolution}p` : ''}
                       {job.options.speed && job.options.speed !== 1
                         ? job.options.speed < 0
@@ -113,6 +113,17 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                           : ` · ${job.options.speed}x`
                         : ''}
                     </span>
+                    {job.encoderInfo && (
+                      <Chip
+                        size="sm"
+                        variant="flat"
+                        color={job.encoderInfo.isHardware ? 'success' : 'default'}
+                        className="h-5 px-1.5 text-[10px] font-mono shrink-0"
+                        title={`${job.encoderInfo.label} (${job.encoderInfo.encoder})`}
+                      >
+                        {job.encoderInfo.isHardware ? job.encoderInfo.vendor.toUpperCase() : 'CPU'}
+                      </Chip>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">

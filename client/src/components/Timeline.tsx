@@ -65,7 +65,27 @@ export const Timeline: React.FC<TimelineProps> = ({
   const zoomWindowLen = Math.min(15, safeDuration);
   const maxZoomStart = Math.max(0, safeDuration - zoomWindowLen);
   const [zoomWindowStart, setZoomWindowStart] = useState(0);
-  const [loadedZoomStripUrl, setLoadedZoomStripUrl] = useState<string | null>(null);
+  const [loadedZoomStrip, setLoadedZoomStrip] = useState<{
+    url: string;
+    start: number;
+    span: number;
+    count: number;
+  } | null>(null);
+  const zoomStripStateRef = useRef<{
+    sessionId: number;
+    inFlight: boolean;
+    lastRequestedStart: number | null;
+    lastRequestedSpan: number | null;
+    settleTimer: number | null;
+    latestWanted: { mediaId: string; qStart: number; span: number; active: boolean } | null;
+  }>({
+    sessionId: 0,
+    inFlight: false,
+    lastRequestedStart: null,
+    lastRequestedSpan: null,
+    settleTimer: null,
+    latestWanted: null,
+  });
   const prevTimeRef = useRef(currentTime);
 
   useEffect(() => {
@@ -349,42 +369,130 @@ export const Timeline: React.FC<TimelineProps> = ({
     });
   }, [sprite, zoomWindowStart, zoomWindowLen]);
 
-  // Fetch dedicated 10-frame strip for current 15s precision window (debounced + preloaded)
+  const quantizedZoomStart = Math.min(maxZoomStart, Math.max(0, Math.round(zoomWindowStart * 2) / 2));
+  const quantizedZoomSpan = Number(zoomWindowLen.toFixed(1));
+
+  // Reset zoom strip state when switching media or unmounting
   useEffect(() => {
-    if (!mediaId) {
-      setLoadedZoomStripUrl(null);
+    const st = zoomStripStateRef.current;
+    st.sessionId += 1;
+    st.inFlight = false;
+    st.lastRequestedStart = null;
+    st.lastRequestedSpan = null;
+    st.latestWanted = null;
+    if (st.settleTimer !== null) {
+      window.clearTimeout(st.settleTimer);
+      st.settleTimer = null;
+    }
+    setLoadedZoomStrip(null);
+    return () => {
+      st.sessionId += 1;
+      if (st.settleTimer !== null) {
+        window.clearTimeout(st.settleTimer);
+        st.settleTimer = null;
+      }
+    };
+  }, [mediaId]);
+
+  // Fetch dedicated 10-frame strip for current 15s precision window:
+  // - Continuous playback triggers every >= 1.5s step without debounce starvation
+  // - Never cancels in-flight requests; chains a catch-up fetch if the window moved further
+  // - Settles to exact 0.5s alignment shortly after playback pauses or scrubbing stops
+  useEffect(() => {
+    const st = zoomStripStateRef.current;
+    if (!mediaId) return;
+
+    const isDragging = Boolean(dragMode || zoomDragMode);
+    st.latestWanted = {
+      mediaId,
+      qStart: quantizedZoomStart,
+      span: quantizedZoomSpan,
+      active: !isDragging,
+    };
+
+    if (isDragging) {
+      if (st.settleTimer !== null) {
+        window.clearTimeout(st.settleTimer);
+        st.settleTimer = null;
+      }
       return;
     }
-    if (dragMode || zoomDragMode) return;
-    const qStart = Math.min(maxZoomStart, Math.max(0, Math.round(zoomWindowStart * 2) / 2));
-    const url = `/api/media/${mediaId}/zoom-strip?start=${qStart.toFixed(1)}&span=${zoomWindowLen.toFixed(1)}&count=10`;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      const img = new Image();
-      img.onload = () => {
-        if (!cancelled) setLoadedZoomStripUrl(url);
-      };
-      img.src = url;
-    }, 350);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [mediaId, zoomWindowStart, zoomWindowLen, maxZoomStart, dragMode, zoomDragMode]);
 
-  const getZoomCellStyle = (cellIndex: number, fallbackIdx: number): React.CSSProperties => {
-    if (loadedZoomStripUrl) {
+    const STEP_THRESHOLD = Math.min(1.5, Math.max(0.5, quantizedZoomSpan / 10));
+    const SETTLE_MS = 280;
+
+    const scheduleSettle = (sessionId: number) => {
+      if (st.settleTimer !== null) {
+        window.clearTimeout(st.settleTimer);
+      }
+      st.settleTimer = window.setTimeout(() => {
+        st.settleTimer = null;
+        if (st.sessionId !== sessionId || st.inFlight) return;
+        const latest = st.latestWanted;
+        if (!latest || !latest.active) return;
+        if (st.lastRequestedStart !== latest.qStart || st.lastRequestedSpan !== latest.span) {
+          triggerFetch(latest.mediaId, latest.qStart, latest.span);
+        }
+      }, SETTLE_MS);
+    };
+
+    const triggerFetch = (reqMediaId: string, reqStart: number, reqSpan: number) => {
+      if (st.settleTimer !== null) {
+        window.clearTimeout(st.settleTimer);
+        st.settleTimer = null;
+      }
+      const sessionId = st.sessionId;
       const count = 10;
-      const posX = count > 1 ? (cellIndex / (count - 1)) * 100 : 0;
-      return {
-        backgroundImage: `url(${loadedZoomStripUrl})`,
-        backgroundSize: `${count * 100}% 100%`,
-        backgroundPosition: `${posX}% 0%`,
-        backgroundRepeat: 'no-repeat',
+      const url = `/api/media/${reqMediaId}/zoom-strip?start=${reqStart.toFixed(1)}&span=${reqSpan.toFixed(1)}&count=${count}`;
+      st.inFlight = true;
+      st.lastRequestedStart = reqStart;
+      st.lastRequestedSpan = reqSpan;
+
+      const finish = (ok: boolean) => {
+        if (st.sessionId !== sessionId) return;
+        st.inFlight = false;
+        if (ok) {
+          setLoadedZoomStrip({ url, start: reqStart, span: reqSpan, count });
+        }
+        const wanted = st.latestWanted;
+        if (!wanted || !wanted.active || wanted.mediaId !== reqMediaId) return;
+        const spanChanged = Math.abs(wanted.span - reqSpan) > 0.05;
+        const drift = Math.abs(wanted.qStart - reqStart);
+        if (spanChanged || drift >= STEP_THRESHOLD) {
+          triggerFetch(wanted.mediaId, wanted.qStart, wanted.span);
+        } else if (drift > 0.05) {
+          scheduleSettle(sessionId);
+        }
       };
+
+      const img = new Image();
+      img.onload = () => finish(true);
+      img.onerror = () => finish(false);
+      img.src = url;
+    };
+
+    if (st.inFlight) return;
+
+    const isFirst = st.lastRequestedStart === null || st.lastRequestedSpan === null;
+    const spanChanged = !isFirst && Math.abs(quantizedZoomSpan - st.lastRequestedSpan!) > 0.05;
+    const drift = isFirst ? Infinity : Math.abs(quantizedZoomStart - st.lastRequestedStart!);
+
+    if (isFirst || spanChanged || drift >= STEP_THRESHOLD) {
+      triggerFetch(mediaId, quantizedZoomStart, quantizedZoomSpan);
+    } else if (drift > 0.05) {
+      scheduleSettle(st.sessionId);
     }
-    return getSpriteStyle(fallbackIdx);
-  };
+  }, [mediaId, quantizedZoomStart, quantizedZoomSpan, dragMode, zoomDragMode]);
+
+  const showLoadedZoomStrip =
+    loadedZoomStrip !== null &&
+    Math.abs(loadedZoomStrip.span - zoomWindowLen) < 0.25 &&
+    Math.abs(loadedZoomStrip.start - zoomWindowStart) < zoomWindowLen;
+
+  const loadedZoomStripOffsetPct =
+    showLoadedZoomStrip && loadedZoomStrip
+      ? ((loadedZoomStrip.start - zoomWindowStart) / Math.max(0.1, zoomWindowLen)) * 100
+      : 0;
 
   const getSpriteStyle = (frameIdx: number): React.CSSProperties => {
     const col = frameIdx % sprite.cols;
@@ -671,17 +779,47 @@ export const Timeline: React.FC<TimelineProps> = ({
           className="relative mt-6 rounded-xl border border-white/10 bg-salt-950/90 overflow-visible cursor-crosshair touch-none"
         >
           {/* Zoomed Sprite Strip */}
-          <div
-            className="grid h-10 w-full overflow-hidden rounded-t-xl"
-            style={{ gridTemplateColumns: `repeat(${zoomStripFrames.length}, minmax(0, 1fr))` }}
-          >
-            {zoomStripFrames.map((f, i) => (
+          <div className="relative h-10 w-full overflow-hidden rounded-t-xl">
+            {/* Base fallback from global sprite sheet (always aligned with current window) */}
+            <div
+              className="grid h-full w-full"
+              style={{ gridTemplateColumns: `repeat(${zoomStripFrames.length}, minmax(0, 1fr))` }}
+            >
+              {zoomStripFrames.map((f) => (
+                <div
+                  key={f.key}
+                  className="h-full w-full border-r border-white/25 last:border-r-0 opacity-80"
+                  style={getSpriteStyle(f.idx)}
+                />
+              ))}
+            </div>
+
+            {/* Dedicated 10-frame zoom strip overlay, shifted in lockstep with zoomWindowStart */}
+            {showLoadedZoomStrip && loadedZoomStrip && (
               <div
-                key={f.key}
-                className="h-full w-full border-r border-white/25 last:border-r-0 opacity-80"
-                style={getZoomCellStyle(i, f.idx)}
-              />
-            ))}
+                className="pointer-events-none absolute inset-0 grid bg-salt-950 will-change-transform"
+                style={{
+                  gridTemplateColumns: `repeat(${loadedZoomStrip.count}, minmax(0, 1fr))`,
+                  transform: `translateX(${loadedZoomStripOffsetPct}%)`,
+                }}
+              >
+                {Array.from({ length: loadedZoomStrip.count }, (_, i) => {
+                  const posX = loadedZoomStrip.count > 1 ? (i / (loadedZoomStrip.count - 1)) * 100 : 0;
+                  return (
+                    <div
+                      key={i}
+                      className="h-full w-full border-r border-white/25 last:border-r-0 opacity-80"
+                      style={{
+                        backgroundImage: `url(${loadedZoomStrip.url})`,
+                        backgroundSize: `${loadedZoomStrip.count * 100}% 100%`,
+                        backgroundPosition: `${posX}% 0%`,
+                        backgroundRepeat: 'no-repeat',
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Zoomed Audio Waveform (SVG mirrored envelope + 1s precision ticks) */}

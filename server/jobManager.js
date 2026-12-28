@@ -2,7 +2,7 @@ import os from 'node:os';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { probeMedia, runCompressJob } from './ffmpeg.js';
+import { getCachedHardwareCapabilities, probeMedia, resolveEffectiveEncoder, runCompressJob } from './ffmpeg.js';
 
 export class JobManager {
   constructor() {
@@ -37,6 +37,7 @@ export class JobManager {
       filename: job.filename,
       outputFilename: job.outputFilename,
       options: job.options,
+      encoderInfo: job.encoderInfo || null,
       status: job.status,
       queuePosition: job.status === 'queued' ? this.queue.indexOf(job.id) + 1 : 0,
       progress: job.progress,
@@ -96,7 +97,7 @@ export class JobManager {
     return () => this.globalListeners.delete(res);
   }
 
-  enqueue(record, options, mimeTypeGuess) {
+  enqueue(record, options, mimeTypeGuess, capabilities = null) {
     const jobId = randomUUID().slice(0, 12);
     const allowedContainers = {
       h264: ['mp4', 'mkv', 'mov'],
@@ -108,6 +109,12 @@ export class JobManager {
     const validForCodec = allowedContainers[codec] || allowedContainers.h264;
     const container = validForCodec.includes(options.container) ? options.container : validForCodec[0];
     const outExt = `.${container}`;
+    const encoderInfo = resolveEffectiveEncoder(
+      codec,
+      Boolean(options.hwAccel),
+      options.hwEncoder || null,
+      capabilities || getCachedHardwareCapabilities()
+    );
     const normalizedOptions = { ...options, codec, container };
     const outputPath = join(record.dir, `output_${jobId}${outExt}`);
     const baseName = record.filename.replace(/\.[^.]+$/, '');
@@ -122,6 +129,7 @@ export class JobManager {
       outputFilename,
       mimeType: mimeTypeGuess(outExt),
       options: normalizedOptions,
+      encoderInfo,
       status: 'queued',
       progress: {
         percent: 0,
@@ -180,7 +188,7 @@ export class JobManager {
       duration: job.record.meta.duration,
       hasAudio: Boolean(job.record.meta.audio),
       videoMeta: job.record.meta.video,
-      options: job.options,
+      options: { ...job.options, resolvedEncoderInfo: job.encoderInfo },
       threads: threadsPerWorker,
       onProgress: (prog) => {
         job.progress = prog;

@@ -11,6 +11,7 @@ import type {
   CompressOptions,
   CropAspectPreset,
   CropRect,
+  EncoderCapabilities,
   FrameABPreview,
   JobQueueConfig,
   JobRecord,
@@ -61,10 +62,14 @@ export default function App() {
     audioBitrate: '128',
     muteAudio: false,
     speed: 1,
+    hwAccel: true,
+    hwEncoder: null,
     crop: null,
     masks: [],
   });
 
+  const [hwCapabilities, setHwCapabilities] = useState<EncoderCapabilities | null>(null);
+  const [hwLoading, setHwLoading] = useState(true);
   const [queueConfig, setQueueConfig] = useState<JobQueueConfig>(DEFAULT_CONFIG);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [logsByJob, setLogsByJob] = useState<Record<string, string[]>>({});
@@ -74,6 +79,24 @@ export default function App() {
   const togglePlayRef = useRef<(() => void) | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const lastSeekAtRef = useRef(0);
+
+  // Probe local GPU hardware encoder capabilities on startup
+  useEffect(() => {
+    let active = true;
+    fetch('/api/capabilities')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.hardware) return;
+        setHwCapabilities(data.hardware);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setHwLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Connect to global parallel job queue SSE stream
   useEffect(() => {
@@ -586,6 +609,8 @@ export default function App() {
                 onChange={setOptions}
                 onStartCompress={handleStartCompress}
                 isRunning={queueConfig.runningCount > 0}
+                hwCapabilities={hwCapabilities}
+                hwLoading={hwLoading}
                 currentTime={currentTime}
                 editMode={editMode}
                 onEditModeChange={(mode) => {

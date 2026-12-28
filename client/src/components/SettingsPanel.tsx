@@ -14,8 +14,17 @@ import {
   Switch,
   Divider,
 } from '@heroui/react';
-import { Sliders, Zap, Film, VolumeX, Volume2, Gauge, RotateCcw } from 'lucide-react';
-import type { CompressOptions, CropAspectPreset, CropRect, MaskRegion, MediaMeta, VideoCodec, VideoContainer } from '../types';
+import { Sliders, Zap, Film, VolumeX, Volume2, Gauge, RotateCcw, Cpu } from 'lucide-react';
+import type {
+  CompressOptions,
+  CropAspectPreset,
+  CropRect,
+  EncoderCapabilities,
+  MaskRegion,
+  MediaMeta,
+  VideoCodec,
+  VideoContainer,
+} from '../types';
 import {
   CODEC_CONTAINERS,
   estimateOutputBytes,
@@ -33,6 +42,8 @@ interface SettingsPanelProps {
   onChange: (next: CompressOptions) => void;
   onStartCompress: () => void;
   isRunning: boolean;
+  hwCapabilities?: EncoderCapabilities | null;
+  hwLoading?: boolean;
   currentTime: number;
   editMode: StageEditMode;
   onEditModeChange: (mode: StageEditMode) => void;
@@ -85,6 +96,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onChange,
   onStartCompress,
   isRunning,
+  hwCapabilities = null,
+  hwLoading = false,
   currentTime,
   editMode,
   onEditModeChange,
@@ -110,12 +123,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const effectiveDuration = Math.max(0.1, trimDuration / absSpeed);
   const isTrimmed = meta.duration > 0 && trimDuration < meta.duration - 0.5;
   const sourceCodecInfo = resolveSourceVideoCodec(meta.video?.codec);
+  const codecHwList = hwCapabilities?.codecs?.[options.codec]?.available || [];
+  const hasHwForCodec = codecHwList.length > 0;
+  const hwEnabled = options.hwAccel !== false;
+  const activeHwEncoder =
+    hwEnabled && hasHwForCodec
+      ? codecHwList.find((item) => item.encoder === options.hwEncoder) || codecHwList[0]
+      : null;
+
   const codecItems = [
-    ...ALL_CODECS.map((c) => ({
-      key: c.key as string,
-      label: sourceCodecInfo.matchedCodec === c.key ? `${c.label} · 原片` : c.label,
-      isOriginal: sourceCodecInfo.matchedCodec === c.key,
-    })),
+    ...ALL_CODECS.map((c) => {
+      const hasGpu = (hwCapabilities?.codecs?.[c.key]?.available?.length || 0) > 0;
+      const isOrig = sourceCodecInfo.matchedCodec === c.key;
+      const tags: string[] = [];
+      if (isOrig) tags.push('原片');
+      if (hasGpu) tags.push('GPU');
+      return {
+        key: c.key as string,
+        label: tags.length > 0 ? `${c.label} · ${tags.join(' / ')}` : c.label,
+        isOriginal: isOrig,
+      };
+    }),
     ...(!sourceCodecInfo.isSupported
       ? [
           {
@@ -185,8 +213,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <Sliders className="h-4 w-4 text-sky-400" />
           <span className="text-[15px] font-semibold text-white">压制参数与预设</span>
         </div>
-        <Chip size="sm" variant="flat" color="primary" className="font-mono text-xs">
-          {options.codec.toUpperCase()} · {options.container.toUpperCase()} · CRF {options.crf}
+        <Chip size="sm" variant="flat" color={activeHwEncoder ? 'success' : 'primary'} className="font-mono text-xs">
+          {options.codec.toUpperCase()}
+          {activeHwEncoder ? ` (${activeHwEncoder.vendor.toUpperCase()})` : ''} · {options.container.toUpperCase()} ·{' '}
+          {activeHwEncoder ? 'CQ' : 'CRF'} {options.crf}
         </Chip>
       </CardHeader>
 
@@ -239,7 +269,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               const val = raw as VideoCodec;
               const allowed = CODEC_CONTAINERS[val];
               const nextContainer = allowed.includes(options.container) ? options.container : allowed[0];
-              onChange({ ...options, codec: val, container: nextContainer });
+              onChange({ ...options, codec: val, container: nextContainer, hwEncoder: null });
             }}
           >
             {codecItems.map((item) => (
@@ -277,13 +307,75 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </Select>
         </div>
 
+        {/* GPU Hardware Acceleration */}
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-salt-950/60 px-3 py-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            {activeHwEncoder ? (
+              <Zap className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : (
+              <Cpu className="h-4 w-4 shrink-0 text-slate-400" />
+            )}
+            <div className="flex flex-col min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[13px] text-slate-200 truncate">GPU 硬件加速</span>
+                {activeHwEncoder && (
+                  <Chip size="sm" variant="flat" color="success" className="h-4 px-1 text-[10px] font-mono">
+                    {activeHwEncoder.vendor.toUpperCase()}
+                  </Chip>
+                )}
+              </div>
+              <span className="text-[11px] text-slate-400 truncate">
+                {hwLoading
+                  ? '正在探测本机 GPU 编码器…'
+                  : activeHwEncoder
+                    ? `${activeHwEncoder.label} · ${activeHwEncoder.encoder}`
+                    : !hwEnabled && hasHwForCodec
+                      ? '已关闭 · 当前使用 CPU 软编'
+                      : hwCapabilities?.hasAnyHardware && !hasHwForCodec
+                        ? `${options.codec.toUpperCase()} 无可用 GPU，自动使用 CPU 软编`
+                        : '未检测到可用 GPU 编码器 (CPU 软编)'}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {hwEnabled && codecHwList.length > 1 && (
+              <Select
+                aria-label="GPU Encoder"
+                size="sm"
+                variant="flat"
+                className="w-32"
+                selectedKeys={[activeHwEncoder?.encoder || codecHwList[0].encoder]}
+                onSelectionChange={(keys) => {
+                  const val = Array.from(keys)[0] as string;
+                  if (val) onChange({ ...options, hwEncoder: val });
+                }}
+              >
+                {codecHwList.map((item) => (
+                  <SelectItem key={item.encoder} textValue={item.label}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </Select>
+            )}
+            <Switch
+              aria-label="启用 GPU 硬件加速"
+              size="sm"
+              color="success"
+              isDisabled={hwLoading || !hwCapabilities?.hasAnyHardware}
+              isSelected={Boolean(hwCapabilities?.hasAnyHardware && hwEnabled)}
+              onValueChange={(val) => onChange({ ...options, hwAccel: val })}
+            />
+          </div>
+        </div>
+
         {/* Speed Preset */}
         <Select
           label="编码速度"
           labelPlacement="outside-top"
           size="sm"
           variant="bordered"
-          isDisabled={options.codec === 'vp9'}
+          isDisabled={options.codec === 'vp9' && !activeHwEncoder}
           selectedKeys={[options.preset]}
           onSelectionChange={(keys) => {
             const val = Array.from(keys)[0] as CompressOptions['preset'];
@@ -405,7 +497,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         {/* CRF Slider */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[13px]">
-            <span className="text-slate-300">画质因子 (CRF)</span>
+            <span className="text-slate-300">
+              {activeHwEncoder ? '画质因子 (CQ / QP)' : '画质因子 (CRF)'}
+            </span>
             <span className="font-mono text-sky-300">
               {options.crf} · {crfLabel}
             </span>

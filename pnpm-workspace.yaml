@@ -1,4 +1,4 @@
-onlyBuiltDependencies:
-  - '@heroui/shared-utils'
-  - esbuild
-  - ffmpeg-static
+allowBuilds:
+  '@heroui/shared-utils': true
+  esbuild: true
+  ffmpeg-static: true

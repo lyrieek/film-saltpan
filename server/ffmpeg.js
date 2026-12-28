@@ -360,7 +360,269 @@ const AV1_CPU_USED = {
   slow: '3',
 };
 
-function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false } = {}) {
+const SVT_AV1_PRESET = {
+  ultrafast: '10',
+  fast: '8',
+  medium: '6',
+  slow: '4',
+};
+
+const NVENC_PRESET = {
+  ultrafast: 'p1',
+  fast: 'p3',
+  medium: 'p4',
+  slow: 'p6',
+};
+
+const QSV_PRESET = {
+  ultrafast: 'veryfast',
+  fast: 'faster',
+  medium: 'medium',
+  slow: 'slow',
+};
+
+const AMF_QUALITY = {
+  ultrafast: 'speed',
+  fast: 'speed',
+  medium: 'balanced',
+  slow: 'quality',
+};
+
+const HW_ENCODER_CANDIDATES = {
+  h264: [
+    { encoder: 'h264_nvenc', vendor: 'nvenc', label: 'NVIDIA NVENC' },
+    { encoder: 'h264_qsv', vendor: 'qsv', label: 'Intel QSV' },
+    { encoder: 'h264_amf', vendor: 'amf', label: 'AMD AMF' },
+    { encoder: 'h264_videotoolbox', vendor: 'videotoolbox', label: 'Apple VideoToolbox' },
+  ],
+  h265: [
+    { encoder: 'hevc_nvenc', vendor: 'nvenc', label: 'NVIDIA NVENC' },
+    { encoder: 'hevc_qsv', vendor: 'qsv', label: 'Intel QSV' },
+    { encoder: 'hevc_amf', vendor: 'amf', label: 'AMD AMF' },
+    { encoder: 'hevc_videotoolbox', vendor: 'videotoolbox', label: 'Apple VideoToolbox' },
+  ],
+  vp9: [{ encoder: 'vp9_qsv', vendor: 'qsv', label: 'Intel QSV' }],
+  av1: [
+    { encoder: 'av1_nvenc', vendor: 'nvenc', label: 'NVIDIA NVENC' },
+    { encoder: 'av1_qsv', vendor: 'qsv', label: 'Intel QSV' },
+    { encoder: 'av1_amf', vendor: 'amf', label: 'AMD AMF' },
+  ],
+};
+
+let cachedHwCapabilities = null;
+let hwProbePromise = null;
+
+function listCompiledEncoders() {
+  return new Promise((resolve) => {
+    const proc = spawn(FFMPEG_BIN, ['-hide_banner', '-encoders']);
+    let stdout = '';
+    proc.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    proc.on('error', () => resolve(new Set()));
+    proc.on('close', () => {
+      const set = new Set();
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = line.match(/^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+([a-zA-Z0-9_-]+)/);
+        if (m) set.add(m[1]);
+      }
+      resolve(set);
+    });
+  });
+}
+
+function testHardwareEncoder(encoder, vendor, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const pixFmt = vendor === 'qsv' ? 'nv12' : 'yuv420p';
+    const args = [
+      '-hide_banner',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:s=256x256:d=0.04:r=25',
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      pixFmt,
+      '-c:v',
+      encoder,
+      '-f',
+      'null',
+      '-',
+    ];
+
+    const proc = spawn(FFMPEG_BIN, args);
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+      finish(false);
+    }, timeoutMs);
+
+    proc.on('error', () => finish(false));
+    proc.on('close', (code) => finish(code === 0));
+  });
+}
+
+/**
+ * Probe available GPU hardware encoders on this machine via real 1-frame test encodes.
+ * Cached for the lifetime of the server process.
+ */
+export async function probeHardwareEncoders({ force = false } = {}) {
+  if (!force && cachedHwCapabilities) return cachedHwCapabilities;
+  if (!force && hwProbePromise) return hwProbePromise;
+
+  hwProbePromise = (async () => {
+    const compiled = await listCompiledEncoders();
+    const softwareAv1Encoder = compiled.has('libsvtav1') ? 'libsvtav1' : 'libaom-av1';
+
+    const probeTasks = [];
+    for (const [codec, candidates] of Object.entries(HW_ENCODER_CANDIDATES)) {
+      for (const cand of candidates) {
+        if (compiled.has(cand.encoder)) {
+          probeTasks.push(
+            testHardwareEncoder(cand.encoder, cand.vendor).then((ok) => ({
+              codec,
+              ...cand,
+              ok,
+            }))
+          );
+        }
+      }
+    }
+
+    const results = await Promise.all(probeTasks);
+    const codecs = {
+      h264: { available: [], recommended: null },
+      h265: { available: [], recommended: null },
+      vp9: { available: [], recommended: null },
+      av1: { available: [], recommended: null },
+    };
+
+    for (const [codec, candidates] of Object.entries(HW_ENCODER_CANDIDATES)) {
+      const working = candidates.filter((cand) =>
+        results.some((r) => r.codec === codec && r.encoder === cand.encoder && r.ok)
+      );
+      codecs[codec] = {
+        available: working,
+        recommended: working[0]?.encoder || null,
+      };
+    }
+
+    const hasAnyHardware = Object.values(codecs).some((c) => c.available.length > 0);
+    cachedHwCapabilities = {
+      probedAt: Date.now(),
+      hasAnyHardware,
+      softwareAv1Encoder,
+      codecs,
+    };
+    return cachedHwCapabilities;
+  })().finally(() => {
+    hwProbePromise = null;
+  });
+
+  return hwProbePromise;
+}
+
+export function getCachedHardwareCapabilities() {
+  return cachedHwCapabilities;
+}
+
+/**
+ * Resolve the effective FFmpeg video encoder for a given codec and hardware acceleration preference.
+ */
+export function resolveEffectiveEncoder(codec = 'h264', hwAccel = false, preferredHwEncoder = null, capabilities = cachedHwCapabilities) {
+  const safeCodec = ['h264', 'h265', 'vp9', 'av1'].includes(codec) ? codec : 'h264';
+  const swAv1 = capabilities?.softwareAv1Encoder || 'libaom-av1';
+
+  if (hwAccel && capabilities?.codecs?.[safeCodec]) {
+    const avail = capabilities.codecs[safeCodec].available || [];
+    if (avail.length > 0) {
+      const matched =
+        (preferredHwEncoder && avail.find((a) => a.encoder === preferredHwEncoder)) || avail[0];
+      return {
+        encoder: matched.encoder,
+        isHardware: true,
+        vendor: matched.vendor,
+        label: matched.label,
+      };
+    }
+  }
+
+  if (safeCodec === 'h265') {
+    return { encoder: 'libx265', isHardware: false, vendor: 'cpu', label: 'CPU (x265)' };
+  }
+  if (safeCodec === 'vp9') {
+    return { encoder: 'libvpx-vp9', isHardware: false, vendor: 'cpu', label: 'CPU (VP9)' };
+  }
+  if (safeCodec === 'av1') {
+    return {
+      encoder: swAv1,
+      isHardware: false,
+      vendor: 'cpu',
+      label: swAv1 === 'libsvtav1' ? 'CPU (SVT-AV1)' : 'CPU (libaom)',
+    };
+  }
+  return { encoder: 'libx264', isHardware: false, vendor: 'cpu', label: 'CPU (x264)' };
+}
+
+function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, resolvedEncoder = null } = {}) {
+  const eff = resolvedEncoder || resolveEffectiveEncoder(codec, false);
+
+  if (eff.isHardware) {
+    const enc = eff.encoder;
+    if (eff.vendor === 'nvenc') {
+      const nvPreset = forPreview ? 'p2' : NVENC_PRESET[preset] || 'p4';
+      args.push('-c:v', enc, '-rc', 'vbr', '-cq', String(crf), '-b:v', '0', '-preset', nvPreset);
+      if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
+      args.push('-pix_fmt', 'yuv420p');
+      return;
+    }
+    if (eff.vendor === 'qsv') {
+      const qsvPreset = forPreview ? 'veryfast' : QSV_PRESET[preset] || 'medium';
+      args.push('-c:v', enc, '-global_quality', String(crf), '-preset', qsvPreset);
+      if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
+      args.push('-pix_fmt', 'nv12');
+      return;
+    }
+    if (eff.vendor === 'amf') {
+      const amfQuality = forPreview ? 'speed' : AMF_QUALITY[preset] || 'balanced';
+      args.push(
+        '-c:v',
+        enc,
+        '-rc',
+        'cqp',
+        '-qp_i',
+        String(crf),
+        '-qp_p',
+        String(crf),
+        '-quality',
+        amfQuality
+      );
+      if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
+      args.push('-pix_fmt', 'yuv420p');
+      return;
+    }
+    if (eff.vendor === 'videotoolbox') {
+      // VideoToolbox uses -q:v 1..100 (higher = better quality), map CRF 14..36 inversely
+      const vtQ = Math.round(Math.max(25, Math.min(90, 100 - (crf - 10) * 2.5)));
+      args.push('-c:v', enc, '-q:v', String(vtQ));
+      if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
+      args.push('-pix_fmt', 'yuv420p');
+      return;
+    }
+  }
+
   if (codec === 'h265') {
     args.push('-c:v', 'libx265', '-crf', String(crf), '-preset', preset);
     if (!forPreview) args.push('-tag:v', 'hvc1');
@@ -381,21 +643,26 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false } =
       'yuv420p'
     );
   } else if (codec === 'av1') {
-    const cpuUsed = forPreview ? '6' : AV1_CPU_USED[preset] || '5';
-    args.push(
-      '-c:v',
-      'libaom-av1',
-      '-crf',
-      String(crf),
-      '-b:v',
-      '0',
-      '-cpu-used',
-      cpuUsed,
-      '-row-mt',
-      '1',
-      '-pix_fmt',
-      'yuv420p'
-    );
+    if (eff.encoder === 'libsvtav1') {
+      const svtPreset = forPreview ? '8' : SVT_AV1_PRESET[preset] || '6';
+      args.push('-c:v', 'libsvtav1', '-crf', String(crf), '-preset', svtPreset, '-pix_fmt', 'yuv420p');
+    } else {
+      const cpuUsed = forPreview ? '6' : AV1_CPU_USED[preset] || '5';
+      args.push(
+        '-c:v',
+        'libaom-av1',
+        '-crf',
+        String(crf),
+        '-b:v',
+        '0',
+        '-cpu-used',
+        cpuUsed,
+        '-row-mt',
+        '1',
+        '-pix_fmt',
+        'yuv420p'
+      );
+    }
   } else {
     args.push('-c:v', 'libx264', '-crf', String(crf), '-preset', preset, '-pix_fmt', 'yuv420p');
   }
@@ -690,9 +957,30 @@ export async function generateFramePreview(filePath, outDir, timestamp, options,
   }
 
   const crf = Number(options.crf ?? 23);
-  appendVideoCodecArgs(clipArgs, codec, crf, options.preset || 'medium', { forPreview: true });
-  clipArgs.push('-an', tempClip);
-  await execFfmpeg(clipArgs);
+  const caps = options.hwAccel ? await probeHardwareEncoders() : getCachedHardwareCapabilities();
+  const resolvedEncoder = resolveEffectiveEncoder(codec, Boolean(options.hwAccel), options.hwEncoder || null, caps);
+
+  const runPreviewEncode = async (enc) => {
+    const args = [...clipArgs];
+    appendVideoCodecArgs(args, codec, crf, options.preset || 'medium', {
+      forPreview: true,
+      resolvedEncoder: enc,
+    });
+    args.push('-an', tempClip);
+    await execFfmpeg(args);
+  };
+
+  try {
+    await runPreviewEncode(resolvedEncoder);
+  } catch (err) {
+    if (resolvedEncoder.isHardware) {
+      // Fallback to software encoder for single-frame preview if hardware encode rejects frame dimensions/session
+      const swFallback = resolveEffectiveEncoder(codec, false, null, caps);
+      await runPreviewEncode(swFallback);
+    } else {
+      throw err;
+    }
+  }
 
   await execFfmpeg(['-y', '-v', 'error', '-i', tempClip, '-frames:v', '1', '-q:v', '2', compressedFrame]);
   await rm(tempClip, { force: true }).catch(() => {});
@@ -792,8 +1080,16 @@ export function runCompressJob({
   const preset = options.preset || 'medium';
   const codec = options.codec || 'h264';
   const container = options.container || (codec === 'vp9' ? 'webm' : 'mp4');
+  const resolvedEncoder =
+    options.resolvedEncoderInfo ||
+    resolveEffectiveEncoder(codec, Boolean(options.hwAccel), options.hwEncoder || null);
 
-  appendVideoCodecArgs(args, codec, crf, preset);
+  appendVideoCodecArgs(args, codec, crf, preset, { resolvedEncoder });
+  if (onLog) {
+    onLog(
+      `[Film Saltpan] Encoder: ${resolvedEncoder.encoder} (${resolvedEncoder.label}) · ${resolvedEncoder.isHardware ? 'GPU 硬件加速' : 'CPU 软件编码'}`
+    );
+  }
 
   if (options.muteAudio) {
     args.push('-an');

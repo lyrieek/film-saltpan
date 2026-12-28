@@ -51,6 +51,33 @@ export type VideoCodec = 'h264' | 'h265' | 'vp9' | 'av1';
 export type VideoContainer = 'mp4' | 'webm' | 'mkv' | 'mov';
 export type PlaybackSpeed = 0.5 | 0.75 | 1 | 1.25 | 1.5 | 1.75 | 2 | 3 | -1 | -1.5 | -3;
 
+export type HwVendor = 'nvenc' | 'qsv' | 'amf' | 'videotoolbox';
+
+export interface HwEncoderInfo {
+  encoder: string;
+  vendor: HwVendor;
+  label: string;
+}
+
+export interface CodecHwCapability {
+  available: HwEncoderInfo[];
+  recommended: string | null;
+}
+
+export interface EncoderCapabilities {
+  probedAt: number;
+  hasAnyHardware: boolean;
+  softwareAv1Encoder: 'libsvtav1' | 'libaom-av1';
+  codecs: Record<VideoCodec, CodecHwCapability>;
+}
+
+export interface ResolvedEncoderInfo {
+  encoder: string;
+  isHardware: boolean;
+  vendor: HwVendor | 'cpu';
+  label: string;
+}
+
 export interface CropRect {
   x: number; // 0..1 normalized
   y: number; // 0..1 normalized
@@ -90,6 +117,8 @@ export interface CompressOptions {
   audioBitrate: '192' | '128' | '96';
   muteAudio: boolean;
   speed: number;
+  hwAccel?: boolean;
+  hwEncoder?: string | null;
   crop?: CropRect | null;
   masks?: MaskRegion[];
 }
@@ -123,6 +152,7 @@ export interface JobRecord {
   filename: string;
   outputFilename: string;
   options: CompressOptions;
+  encoderInfo?: ResolvedEncoderInfo | null;
   status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
   queuePosition: number;
   progress: JobProgress;

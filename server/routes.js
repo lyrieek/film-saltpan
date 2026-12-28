@@ -12,7 +12,9 @@ import {
   generateReverseAudioPreview,
   generateSpriteSheet,
   generateZoomStrip,
+  getCachedHardwareCapabilities,
   isValidVideoMeta,
+  probeHardwareEncoders,
   probeMedia,
   repairMediaContainer,
 } from './ffmpeg.js';
@@ -181,11 +183,35 @@ export async function registerApiRoutes(fastify) {
   const pendingReverseAudio = new Map();
   const jobManager = new JobManager();
 
+  // Pre-warm hardware encoder detection on startup (non-blocking)
+  probeHardwareEncoders()
+    .then((caps) => {
+      const summary = Object.entries(caps.codecs)
+        .filter(([, c]) => c.available.length > 0)
+        .map(([k, c]) => `${k}: ${c.available.map((a) => a.encoder).join(',')}`)
+        .join(' | ');
+      if (summary) {
+        console.log(`  [GPU] Detected hardware encoders -> ${summary}`);
+      } else {
+        console.log('  [GPU] No hardware video encoders detected, using CPU software encoding');
+      }
+    })
+    .catch((err) => {
+      console.warn('  [GPU] Hardware encoder probe failed:', err.message);
+    });
+
   fastify.get('/api/health', async () => ({
     ok: true,
     app: 'Film Saltpan',
     jobs: jobManager.getConfig(),
+    hardware: getCachedHardwareCapabilities(),
   }));
+
+  fastify.get('/api/capabilities', async (req) => {
+    const force = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const hardware = await probeHardwareEncoders({ force });
+    return { hardware };
+  });
 
   // --- Chunked Streaming Upload (for 2GB - 10GB+ files) ---
   fastify.post('/api/media/upload/init', async (req, reply) => {
@@ -441,7 +467,8 @@ export async function registerApiRoutes(fastify) {
     if (!record) {
       return reply.code(404).send({ error: 'Media not found' });
     }
-    const job = jobManager.enqueue(record, options, guessMime);
+    const caps = options.hwAccel ? await probeHardwareEncoders() : getCachedHardwareCapabilities();
+    const job = jobManager.enqueue(record, options, guessMime, caps);
     return { jobId: job.id, job: jobManager.serializeJob(job) };
   });
 
