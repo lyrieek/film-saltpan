@@ -85,6 +85,10 @@ export function probeMedia(filePath) {
                 fps,
                 pixelFormat: vStream.pix_fmt || '',
                 bitrate: Number(vStream.bit_rate) || 0,
+                colorRange: vStream.color_range || '',
+                colorSpace: vStream.color_space || '',
+                colorTransfer: vStream.color_transfer || '',
+                colorPrimaries: vStream.color_primaries || '',
               }
             : null,
           audio: aStream
@@ -474,8 +478,54 @@ function testHardwareEncoder(encoder, vendor, timeoutMs = 4500) {
   });
 }
 
+function testNvencBFrames(encoder, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const args = [
+      '-hide_banner',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:s=256x256:d=0.12:r=25',
+      '-frames:v',
+      '3',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:v',
+      encoder,
+      '-bf',
+      '2',
+      '-f',
+      'null',
+      '-',
+    ];
+
+    const proc = spawn(FFMPEG_BIN, args);
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+      finish(false);
+    }, timeoutMs);
+
+    proc.on('error', () => finish(false));
+    proc.on('close', (code) => finish(code === 0));
+  });
+}
+
 /**
  * Probe available GPU hardware encoders on this machine via real 1-frame test encodes.
+ * For NVENC encoders, also probes B-frame support (older Pascal GPUs lack HEVC B-frames,
+ * which significantly increases output bitrate at the same CQ value).
  * Cached for the lifetime of the server process.
  */
 export async function probeHardwareEncoders({ force = false } = {}) {
@@ -491,11 +541,18 @@ export async function probeHardwareEncoders({ force = false } = {}) {
       for (const cand of candidates) {
         if (compiled.has(cand.encoder)) {
           probeTasks.push(
-            testHardwareEncoder(cand.encoder, cand.vendor).then((ok) => ({
-              codec,
-              ...cand,
-              ok,
-            }))
+            testHardwareEncoder(cand.encoder, cand.vendor).then(async (ok) => {
+              let supportsBFrames = null;
+              if (ok && cand.vendor === 'nvenc' && (codec === 'h264' || codec === 'h265')) {
+                supportsBFrames = await testNvencBFrames(cand.encoder);
+              }
+              return {
+                codec,
+                ...cand,
+                ok,
+                supportsBFrames,
+              };
+            })
           );
         }
       }
@@ -510,9 +567,17 @@ export async function probeHardwareEncoders({ force = false } = {}) {
     };
 
     for (const [codec, candidates] of Object.entries(HW_ENCODER_CANDIDATES)) {
-      const working = candidates.filter((cand) =>
-        results.some((r) => r.codec === codec && r.encoder === cand.encoder && r.ok)
-      );
+      const working = candidates
+        .map((cand) =>
+          results.find((r) => r.codec === codec && r.encoder === cand.encoder && r.ok)
+        )
+        .filter(Boolean)
+        .map((r) => ({
+          encoder: r.encoder,
+          vendor: r.vendor,
+          label: r.label,
+          supportsBFrames: r.supportsBFrames,
+        }));
       codecs[codec] = {
         available: working,
         recommended: working[0]?.encoder || null,
@@ -576,23 +641,105 @@ export function resolveEffectiveEncoder(codec = 'h264', hwAccel = false, preferr
   return { encoder: 'libx264', isHardware: false, vendor: 'cpu', label: 'CPU (x264)' };
 }
 
-function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, resolvedEncoder = null } = {}) {
+const VALID_COLOR_SPACES = new Set(['bt709', 'bt470bg', 'smpte170m', 'fcc', 'bt2020nc', 'bt2020c']);
+const VALID_COLOR_PRIMARIES = new Set(['bt709', 'bt470m', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020']);
+const VALID_COLOR_TRANSFERS = new Set([
+  'bt709',
+  'gamma22',
+  'gamma28',
+  'smpte170m',
+  'smpte240m',
+  'iec61966-2-1',
+  'bt2020-10',
+  'bt2020-12',
+  'smpte2084',
+  'arib-std-b67',
+]);
+
+function mapScaleColorMatrix(colorSpace) {
+  if (colorSpace === 'bt709') return 'bt709';
+  if (colorSpace === 'bt470bg' || colorSpace === 'smpte170m') return 'bt601';
+  if (colorSpace === 'fcc') return 'fcc';
+  if (colorSpace === 'bt2020nc' || colorSpace === 'bt2020c') return 'bt2020';
+  return null;
+}
+
+/**
+ * Resolve consistent output color range & VUI color metadata to prevent lifted blacks (tv/pc mismatch)
+ * and BT.709/BT.601 color shifts across NVENC, QSV, AMF, x264, x265, VP9, and AV1.
+ */
+function resolveColorConfig(videoMeta = null) {
+  const pixFmt = String(videoMeta?.pixelFormat || '').toLowerCase();
+  const rawRange = String(videoMeta?.colorRange || '').toLowerCase();
+  const isFullRange = rawRange === 'pc' || rawRange === 'jpeg' || pixFmt.startsWith('yuvj');
+
+  const isHd = (Number(videoMeta?.width) || 0) >= 1280 || (Number(videoMeta?.height) || 0) >= 720;
+  const rawSpace = String(videoMeta?.colorSpace || '').toLowerCase();
+  const rawPrimaries = String(videoMeta?.colorPrimaries || '').toLowerCase();
+  const rawTransfer = String(videoMeta?.colorTransfer || '').toLowerCase();
+
+  const colorSpace = VALID_COLOR_SPACES.has(rawSpace) ? rawSpace : isHd ? 'bt709' : null;
+  const colorPrimaries = VALID_COLOR_PRIMARIES.has(rawPrimaries)
+    ? rawPrimaries
+    : colorSpace === 'bt709'
+      ? 'bt709'
+      : null;
+  const colorTransfer = VALID_COLOR_TRANSFERS.has(rawTransfer)
+    ? rawTransfer
+    : colorSpace === 'bt709'
+      ? 'bt709'
+      : null;
+
+  const scaleMatrix = mapScaleColorMatrix(colorSpace);
+  const scaleOpts = [];
+  if (scaleMatrix) {
+    scaleOpts.push(`in_color_matrix=${scaleMatrix}`, `out_color_matrix=${scaleMatrix}`);
+  }
+  scaleOpts.push(`in_range=${isFullRange ? 'pc' : 'tv'}`, 'out_range=tv');
+
+  const outputArgs = ['-color_range', 'tv'];
+  if (colorSpace) outputArgs.push('-colorspace', colorSpace);
+  if (colorPrimaries) outputArgs.push('-color_primaries', colorPrimaries);
+  if (colorTransfer) outputArgs.push('-color_trc', colorTransfer);
+
+  return {
+    isFullRange,
+    needsRangeNormalization: isFullRange,
+    scaleColorOpts: scaleOpts.join(':'),
+    outputArgs,
+  };
+}
+
+function appendVideoCodecArgs(
+  args,
+  codec,
+  crf,
+  preset,
+  { forPreview = false, resolvedEncoder = null, videoMeta = null } = {}
+) {
   const eff = resolvedEncoder || resolveEffectiveEncoder(codec, false);
+  const colorCfg = resolveColorConfig(videoMeta);
 
   if (eff.isHardware) {
     const enc = eff.encoder;
     if (eff.vendor === 'nvenc') {
       const nvPreset = forPreview ? 'p2' : NVENC_PRESET[preset] || 'p4';
       args.push('-c:v', enc, '-rc', 'vbr', '-cq', String(crf), '-b:v', '0', '-preset', nvPreset);
+      if (codec === 'h264') {
+        args.push('-profile:v', 'high');
+      }
+      if (!forPreview && (codec === 'h264' || codec === 'h265')) {
+        args.push('-spatial-aq', '1');
+      }
       if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
-      args.push('-pix_fmt', 'yuv420p');
+      args.push('-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
       return;
     }
     if (eff.vendor === 'qsv') {
       const qsvPreset = forPreview ? 'veryfast' : QSV_PRESET[preset] || 'medium';
       args.push('-c:v', enc, '-global_quality', String(crf), '-preset', qsvPreset);
       if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
-      args.push('-pix_fmt', 'nv12');
+      args.push('-pix_fmt', 'nv12', ...colorCfg.outputArgs);
       return;
     }
     if (eff.vendor === 'amf') {
@@ -610,7 +757,7 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, re
         amfQuality
       );
       if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
-      args.push('-pix_fmt', 'yuv420p');
+      args.push('-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
       return;
     }
     if (eff.vendor === 'videotoolbox') {
@@ -618,7 +765,7 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, re
       const vtQ = Math.round(Math.max(25, Math.min(90, 100 - (crf - 10) * 2.5)));
       args.push('-c:v', enc, '-q:v', String(vtQ));
       if (codec === 'h265' && !forPreview) args.push('-tag:v', 'hvc1');
-      args.push('-pix_fmt', 'yuv420p');
+      args.push('-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
       return;
     }
   }
@@ -626,7 +773,7 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, re
   if (codec === 'h265') {
     args.push('-c:v', 'libx265', '-crf', String(crf), '-preset', preset);
     if (!forPreview) args.push('-tag:v', 'hvc1');
-    args.push('-pix_fmt', 'yuv420p');
+    args.push('-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
   } else if (codec === 'vp9') {
     args.push(
       '-c:v',
@@ -639,13 +786,16 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, re
       'good',
       '-cpu-used',
       forPreview ? '4' : '2',
+      '-row-mt',
+      '1',
       '-pix_fmt',
-      'yuv420p'
+      'yuv420p',
+      ...colorCfg.outputArgs
     );
   } else if (codec === 'av1') {
     if (eff.encoder === 'libsvtav1') {
       const svtPreset = forPreview ? '8' : SVT_AV1_PRESET[preset] || '6';
-      args.push('-c:v', 'libsvtav1', '-crf', String(crf), '-preset', svtPreset, '-pix_fmt', 'yuv420p');
+      args.push('-c:v', 'libsvtav1', '-crf', String(crf), '-preset', svtPreset, '-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
     } else {
       const cpuUsed = forPreview ? '6' : AV1_CPU_USED[preset] || '5';
       args.push(
@@ -660,11 +810,12 @@ function appendVideoCodecArgs(args, codec, crf, preset, { forPreview = false, re
         '-row-mt',
         '1',
         '-pix_fmt',
-        'yuv420p'
+        'yuv420p',
+        ...colorCfg.outputArgs
       );
     }
   } else {
-    args.push('-c:v', 'libx264', '-crf', String(crf), '-preset', preset, '-pix_fmt', 'yuv420p');
+    args.push('-c:v', 'libx264', '-crf', String(crf), '-preset', preset, '-pix_fmt', 'yuv420p', ...colorCfg.outputArgs);
   }
 }
 
@@ -678,6 +829,49 @@ function normalizeHexColor(color) {
     return `0x${color.trim().slice(1)}`;
   }
   return '0x000000';
+}
+
+/**
+ * Compute FFmpeg crop filter string (e.g. "crop=1280:720:0:180") if a non-full-frame crop is configured.
+ */
+export function buildCropFilter(options = {}, videoMeta = null) {
+  const srcW = Number(videoMeta?.width) || 0;
+  const srcH = Number(videoMeta?.height) || 0;
+  if (srcW < 8 || srcH < 8 || !options?.crop) return null;
+
+  const c = options.crop;
+  const nx = Math.max(0, Math.min(0.98, Number(c.x) || 0));
+  const ny = Math.max(0, Math.min(0.98, Number(c.y) || 0));
+  const nw = Math.max(0.02, Math.min(1 - nx, Number(c.w) || 1));
+  const nh = Math.max(0.02, Math.min(1 - ny, Number(c.h) || 1));
+  const isFullFrame = nx <= 0.002 && ny <= 0.002 && nw >= 0.996 && nh >= 0.996;
+  if (isFullFrame) return null;
+
+  const cx = clampEven(nx * srcW, 0, srcW - 2);
+  const cy = clampEven(ny * srcH, 0, srcH - 2);
+  const cw = clampEven(nw * srcW, 2, srcW - cx);
+  const ch = clampEven(nh * srcH, 2, srcH - cy);
+  if (cw >= 2 && ch >= 2 && (cw < srcW || ch < srcH)) {
+    return `crop=${cw}:${ch}:${cx}:${cy}`;
+  }
+  return null;
+}
+
+/**
+ * Check whether the current compress options can run in lossless stream-copy mode (-c copy).
+ * Eligible only when no video filters (crop/masks/scale/fps/speed/reverse) are active.
+ */
+export function isLosslessCopyEligible(options = {}, videoMeta = null) {
+  if (buildCropFilter(options, videoMeta)) return false;
+  if (Array.isArray(options.masks) && options.masks.some((m) => m && m.enabled !== false && (Number(m.w) || 0) > 0.002 && (Number(m.h) || 0) > 0.002)) {
+    return false;
+  }
+  if (options.resolution && options.resolution !== 'original') return false;
+  if (options.fps && options.fps !== 'original') return false;
+  const rawSpeed = Number(options.speed);
+  const speed = Number.isFinite(rawSpeed) && rawSpeed !== 0 ? rawSpeed : 1;
+  if (Math.abs(speed - 1) > 0.001) return false;
+  return true;
 }
 
 /**
@@ -740,29 +934,15 @@ export function buildVideoFilterArgs(options = {}, videoMeta = null, config = {}
     }
   }
 
-  let cropFilter = null;
-  if (srcW >= 8 && srcH >= 8 && options.crop) {
-    const c = options.crop;
-    const nx = Math.max(0, Math.min(0.98, Number(c.x) || 0));
-    const ny = Math.max(0, Math.min(0.98, Number(c.y) || 0));
-    const nw = Math.max(0.02, Math.min(1 - nx, Number(c.w) || 1));
-    const nh = Math.max(0.02, Math.min(1 - ny, Number(c.h) || 1));
-    const isFullFrame = nx <= 0.002 && ny <= 0.002 && nw >= 0.996 && nh >= 0.996;
-    if (!isFullFrame) {
-      const cx = clampEven(nx * srcW, 0, srcW - 2);
-      const cy = clampEven(ny * srcH, 0, srcH - 2);
-      const cw = clampEven(nw * srcW, 2, srcW - cx);
-      const ch = clampEven(nh * srcH, 2, srcH - cy);
-      if (cw >= 2 && ch >= 2 && (cw < srcW || ch < srcH)) {
-        cropFilter = `crop=${cw}:${ch}:${cx}:${cy}`;
-      }
-    }
-  }
+  const cropFilter = buildCropFilter(options, videoMeta);
 
+  const colorCfg = resolveColorConfig(videoMeta);
   const tailFilters = [];
   if (cropFilter) tailFilters.push(cropFilter);
   if (options.resolution && options.resolution !== 'original') {
-    tailFilters.push(`scale=-2:${Number(options.resolution)}`);
+    tailFilters.push(`scale=-2:${Number(options.resolution)}:${colorCfg.scaleColorOpts}`);
+  } else if (colorCfg.needsRangeNormalization) {
+    tailFilters.push(`scale=iw:ih:${colorCfg.scaleColorOpts}`);
   }
   if (includeTemporal) {
     const rawSpeed = Number(options.speed);
@@ -931,14 +1111,27 @@ export async function detectBlackBars(filePath, duration, videoMeta) {
 
 /**
  * Generate an instant single-frame A/B preview at a specific timestamp.
+ * Automatically aligns A's viewport to the same crop region as B so split-screen comparison stays pixel-aligned.
  */
 export async function generateFramePreview(filePath, outDir, timestamp, options, videoMeta = null) {
   const originalFrame = join(outDir, 'preview_a.png');
-  const compressedFrame = join(outDir, 'preview_b.jpg');
+  const compressedFrame = join(outDir, 'preview_b.png');
   const tsNum = Math.max(0, Number(timestamp) || 0);
   const ts = tsNum.toFixed(3);
 
-  await execFfmpeg(['-y', '-v', 'error', '-ss', ts, '-i', filePath, '-frames:v', '1', originalFrame]);
+  const cropFilter = buildCropFilter(options, videoMeta);
+  const origArgs = ['-y', '-v', 'error', '-ss', ts, '-i', filePath, '-frames:v', '1'];
+  if (cropFilter) {
+    origArgs.push('-vf', cropFilter);
+  }
+  origArgs.push(originalFrame);
+  await execFfmpeg(origArgs);
+
+  // If lossless copy is active and eligible, B is visually identical to A
+  if (options.losslessCopy && isLosslessCopyEligible(options, videoMeta)) {
+    await execFfmpeg(['-y', '-v', 'error', '-i', originalFrame, '-frames:v', '1', compressedFrame]);
+    return { originalFrame, compressedFrame };
+  }
 
   const codec = options.codec || 'h264';
   const tempExt = codec === 'vp9' ? '.webm' : '.mp4';
@@ -965,6 +1158,7 @@ export async function generateFramePreview(filePath, outDir, timestamp, options,
     appendVideoCodecArgs(args, codec, crf, options.preset || 'medium', {
       forPreview: true,
       resolvedEncoder: enc,
+      videoMeta,
     });
     args.push('-an', tempClip);
     await execFfmpeg(args);
@@ -982,7 +1176,7 @@ export async function generateFramePreview(filePath, outDir, timestamp, options,
     }
   }
 
-  await execFfmpeg(['-y', '-v', 'error', '-i', tempClip, '-frames:v', '1', '-q:v', '2', compressedFrame]);
+  await execFfmpeg(['-y', '-v', 'error', '-i', tempClip, '-frames:v', '1', compressedFrame]);
   await rm(tempClip, { force: true }).catch(() => {});
 
   return { originalFrame, compressedFrame };
@@ -1051,70 +1245,94 @@ export function runCompressJob({
   const expectedOutDuration = Math.max(0.1, trimDuration / absSpeed);
 
   const args = ['-y'];
-  if (threads && threads > 0) {
-    args.push('-threads', String(threads));
-  }
+  const useLosslessCopy = Boolean(options.losslessCopy) && isLosslessCopyEligible(options, videoMeta);
+  const container = options.container || (options.codec === 'vp9' ? 'webm' : 'mp4');
 
-  if (startTime > 0.01) {
-    args.push('-ss', startTime.toFixed(3));
-  }
-  args.push('-t', trimDuration.toFixed(3));
-  args.push('-i', inputPath);
-
-  const filterGraph = buildVideoFilterArgs(options, videoMeta, {
-    clipStartTime: startTime,
-    trimDuration,
-    includeTemporal: true,
-  });
-  if (filterGraph) {
-    args.push(filterGraph.filterFlag, filterGraph.filterValue);
-    if (filterGraph.useFilterComplex && filterGraph.videoMapLabel) {
-      args.push('-map', filterGraph.videoMapLabel);
-      if (!options.muteAudio && hasAudio) {
-        args.push('-map', '0:a?');
-      }
+  if (useLosslessCopy) {
+    if (startTime > 0.01) {
+      args.push('-ss', startTime.toFixed(3));
     }
-  }
-
-  const crf = Number(options.crf ?? 23);
-  const preset = options.preset || 'medium';
-  const codec = options.codec || 'h264';
-  const container = options.container || (codec === 'vp9' ? 'webm' : 'mp4');
-  const resolvedEncoder =
-    options.resolvedEncoderInfo ||
-    resolveEffectiveEncoder(codec, Boolean(options.hwAccel), options.hwEncoder || null);
-
-  appendVideoCodecArgs(args, codec, crf, preset, { resolvedEncoder });
-  if (onLog) {
-    onLog(
-      `[Film Saltpan] Encoder: ${resolvedEncoder.encoder} (${resolvedEncoder.label}) · ${resolvedEncoder.isHardware ? 'GPU 硬件加速' : 'CPU 软件编码'}`
-    );
-  }
-
-  if (options.muteAudio) {
-    args.push('-an');
-  } else {
-    if (hasAudio) {
-      const af = [];
-      if (isReverse) {
-        af.push('areverse');
-      }
-      if (Math.abs(absSpeed - 1) > 0.001) {
-        af.push(...buildAtempoFilters(absSpeed));
-      }
-      if (af.length > 0) {
-        args.push('-af', af.join(','));
-      }
-    }
-    if (container === 'webm') {
-      args.push('-c:a', 'libopus', '-b:a', `${Number(options.audioBitrate) || 128}k`);
+    args.push('-i', inputPath);
+    args.push('-t', trimDuration.toFixed(3));
+    args.push('-map', '0:v:0');
+    if (options.muteAudio || !hasAudio) {
+      args.push('-an');
     } else {
-      args.push('-c:a', 'aac', '-b:a', `${Number(options.audioBitrate) || 128}k`);
+      args.push('-map', '0:a?');
+      args.push('-c:a', 'copy');
     }
-  }
+    args.push('-c:v', 'copy', '-avoid_negative_ts', 'make_zero');
+    if (container === 'mp4' || container === 'mov') {
+      args.push('-movflags', '+faststart');
+    }
+    if (onLog) {
+      onLog('[Film Saltpan] Mode: Lossless Stream Copy (-c copy) · 极速无损直出（按关键帧对齐切分）');
+    }
+  } else {
+    if (threads && threads > 0) {
+      args.push('-threads', String(threads));
+    }
 
-  if (container === 'mp4' || container === 'mov') {
-    args.push('-movflags', '+faststart');
+    if (startTime > 0.01) {
+      args.push('-ss', startTime.toFixed(3));
+    }
+    args.push('-t', trimDuration.toFixed(3));
+    args.push('-i', inputPath);
+
+    const filterGraph = buildVideoFilterArgs(options, videoMeta, {
+      clipStartTime: startTime,
+      trimDuration,
+      includeTemporal: true,
+    });
+    if (filterGraph) {
+      args.push(filterGraph.filterFlag, filterGraph.filterValue);
+      if (filterGraph.useFilterComplex && filterGraph.videoMapLabel) {
+        args.push('-map', filterGraph.videoMapLabel);
+        if (!options.muteAudio && hasAudio) {
+          args.push('-map', '0:a?');
+        }
+      }
+    }
+
+    const crf = Number(options.crf ?? 23);
+    const preset = options.preset || 'medium';
+    const codec = options.codec || 'h264';
+    const resolvedEncoder =
+      options.resolvedEncoderInfo ||
+      resolveEffectiveEncoder(codec, Boolean(options.hwAccel), options.hwEncoder || null);
+
+    appendVideoCodecArgs(args, codec, crf, preset, { resolvedEncoder, videoMeta });
+    if (onLog) {
+      onLog(
+        `[Film Saltpan] Encoder: ${resolvedEncoder.encoder} (${resolvedEncoder.label}) · ${resolvedEncoder.isHardware ? 'GPU 硬件加速' : 'CPU 软件编码'}`
+      );
+    }
+
+    if (options.muteAudio) {
+      args.push('-an');
+    } else {
+      if (hasAudio) {
+        const af = [];
+        if (isReverse) {
+          af.push('areverse');
+        }
+        if (Math.abs(absSpeed - 1) > 0.001) {
+          af.push(...buildAtempoFilters(absSpeed));
+        }
+        if (af.length > 0) {
+          args.push('-af', af.join(','));
+        }
+      }
+      if (container === 'webm') {
+        args.push('-c:a', 'libopus', '-b:a', `${Number(options.audioBitrate) || 128}k`);
+      } else {
+        args.push('-c:a', 'aac', '-b:a', `${Number(options.audioBitrate) || 128}k`);
+      }
+    }
+
+    if (container === 'mp4' || container === 'mov') {
+      args.push('-movflags', '+faststart');
+    }
   }
 
   args.push('-progress', 'pipe:1', '-nostats', outputPath);
@@ -1694,4 +1912,106 @@ export async function generateZoomStrip(filePath, meta, startSec, spanSec = 15, 
 
   zoomStripInFlight.set(cacheKey, task);
   return task;
+}
+
+/**
+ * Compute objective SSIM and PSNR quality metrics between reference (original) and distorted (compressed) video.
+ * Runs both filters in a single FFmpeg pass with automatic crop/scale alignment.
+ */
+export async function computeQualityMetrics({
+  referencePath,
+  distortedPath,
+  options = {},
+  referenceMeta = null,
+  distortedMeta = null,
+  maxSampleSec = 45,
+}) {
+  const rawSpeed = Number(options.speed);
+  const speed = Number.isFinite(rawSpeed) && rawSpeed !== 0 ? rawSpeed : 1;
+  if (speed < 0) {
+    throw new Error('倒放视频暂不支持逐帧画质评分');
+  }
+  const absSpeed = Math.min(10, Math.max(0.25, Math.abs(speed)));
+
+  const startTime = Math.max(0, Number(options.startTime) || 0);
+  const refDuration = Number(referenceMeta?.duration) || 0;
+  const distDuration = Number(distortedMeta?.duration) || 0;
+  const fullDurationSec = Math.max(0.1, distDuration || Math.max(0.1, (Number(options.endTime) || refDuration) - startTime));
+  const sampledDurationSec = Math.min(fullDurationSec, maxSampleSec);
+  const refReadDuration = Math.min(
+    Math.max(0.1, refDuration - startTime || sampledDurationSec * absSpeed),
+    sampledDurationSec * absSpeed + 0.25
+  );
+
+  const distW = Number(distortedMeta?.video?.width) || Number(referenceMeta?.video?.width) || 0;
+  const distH = Number(distortedMeta?.video?.height) || Number(referenceMeta?.video?.height) || 0;
+  if (distW < 2 || distH < 2) {
+    throw new Error('无法获取有效视频分辨率，无法计算画质指标');
+  }
+
+  const refChain = [];
+  const cropFilter = buildCropFilter(options, referenceMeta?.video);
+  if (cropFilter) refChain.push(cropFilter);
+  refChain.push(`scale=${distW}:${distH}:flags=bicubic`);
+  if (Math.abs(absSpeed - 1) > 0.001) {
+    refChain.push(`setpts=(PTS-STARTPTS)/${absSpeed}`);
+  } else {
+    refChain.push('setpts=PTS-STARTPTS');
+  }
+  if (options.fps && options.fps !== 'original') {
+    refChain.push(`fps=${Number(options.fps)}`);
+  }
+  refChain.push('format=yuv420p');
+
+  const distChain = ['setpts=PTS-STARTPTS', 'format=yuv420p'];
+
+  const filterComplex = [
+    `[0:v]${distChain.join(',')}[dist]`,
+    `[1:v]${refChain.join(',')}[ref]`,
+    '[dist]split=2[d1][d2]',
+    '[ref]split=2[r1][r2]',
+    '[d1][r1]ssim',
+    '[d2][r2]psnr',
+  ].join(';');
+
+  const args = ['-hide_banner', '-v', 'info', '-t', sampledDurationSec.toFixed(3), '-i', distortedPath];
+  if (startTime > 0.01) {
+    args.push('-ss', startTime.toFixed(3));
+  }
+  args.push('-t', refReadDuration.toFixed(3), '-i', referencePath);
+  args.push('-lavfi', filterComplex, '-an', '-f', 'null', '-');
+
+  const stderr = await new Promise((resolve, reject) => {
+    const proc = spawn(FFMPEG_BIN, args);
+    let errOut = '';
+    proc.stderr.on('data', (d) => {
+      errOut += d.toString();
+      if (errOut.length > 16000) errOut = errOut.slice(-16000);
+    });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0) resolve(errOut);
+      else reject(new Error(`画质评分计算失败 (${code}): ${errOut.slice(-300)}`));
+    });
+  });
+
+  const ssimMatch = stderr.match(/SSIM\s+.*?All:([0-9.]+)/i);
+  const psnrMatch = stderr.match(/PSNR\s+.*?average:([0-9.]+|inf)/i);
+
+  if (!ssimMatch && !psnrMatch) {
+    throw new Error('未能解析到有效的 SSIM/PSNR 指标');
+  }
+
+  const ssim = ssimMatch ? Math.round(Number(ssimMatch[1]) * 10000) / 10000 : null;
+  const psnrRaw = psnrMatch ? psnrMatch[1].toLowerCase() : null;
+  const psnrInfinite = psnrRaw === 'inf';
+  const psnr = psnrRaw && !psnrInfinite ? Math.round(Number(psnrRaw) * 100) / 100 : null;
+
+  return {
+    ssim,
+    psnr,
+    psnrInfinite,
+    sampledDurationSec: Math.round(sampledDurationSec * 10) / 10,
+    fullDurationSec: Math.round(fullDurationSec * 10) / 10,
+  };
 }

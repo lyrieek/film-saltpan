@@ -18,7 +18,7 @@ import type {
   MaskRegion,
   MediaRecord,
 } from './types';
-import { CODEC_CONTAINERS, formatBitrate, formatBytes, resolveSourceVideoCodec } from './utils/format';
+import { CODEC_CONTAINERS, formatBitrate, formatBytes, remapCrfForCodec, resolveSourceVideoCodec } from './utils/format';
 
 const DEFAULT_CONFIG: JobQueueConfig = {
   maxConcurrent: 2,
@@ -74,6 +74,9 @@ export default function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [logsByJob, setLogsByJob] = useState<Record<string, string[]>>({});
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [compareJobAId, setCompareJobAId] = useState<string | null>(null);
+  const [metricsLoadingJobId, setMetricsLoadingJobId] = useState<string | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const togglePlayRef = useRef<(() => void) | null>(null);
@@ -143,6 +146,7 @@ export default function App() {
       const { id } = JSON.parse((e as MessageEvent).data);
       setJobs((prev) => prev.filter((j) => j.id !== id));
       setActiveJobId((prevId) => (prevId === id ? null : prevId));
+      setCompareJobAId((prevId) => (prevId === id ? null : prevId));
     });
 
     return () => es.close();
@@ -217,12 +221,16 @@ export default function App() {
       setDetectCropNotice(null);
       setFramePreview(null);
       setActiveJobId(null);
+      setCompareJobAId(null);
+      setMetricsError(null);
       setOptions((prev) => ({
         ...prev,
         startTime: 0,
         endTime: data.meta.duration || 10,
         codec: defaultCodec,
         container: allowedContainers.includes(prev.container) ? prev.container : allowedContainers[0],
+        crf: remapCrfForCodec(prev.crf, prev.codec, defaultCodec),
+        losslessCopy: false,
         crop: null,
         masks: [],
       }));
@@ -398,6 +406,26 @@ export default function App() {
     await fetch(`/api/jobs/${id}`, { method: 'DELETE' });
   };
 
+  const handleComputeMetrics = async (jobId: string) => {
+    setMetricsLoadingJobId(jobId);
+    setMetricsError(null);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/metrics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setMetricsError(err.error || '画质评分计算失败');
+      }
+    } catch {
+      setMetricsError('画质评分请求失败');
+    } finally {
+      setMetricsLoadingJobId((prev) => (prev === jobId ? null : prev));
+    }
+  };
+
   const showSegmentNotice = (msg: string) => {
     if (segmentNoticeTimerRef.current) window.clearTimeout(segmentNoticeTimerRef.current);
     setSegmentNotice(msg);
@@ -472,6 +500,9 @@ export default function App() {
 
   const activeJob = jobs.find((j) => j.id === activeJobId) || null;
   const activeJobResult = activeJob?.status === 'done' ? activeJob.result : null;
+  const completedMediaJobs = media
+    ? jobs.filter((j) => j.mediaId === media.id && j.status === 'done' && j.result)
+    : [];
 
   return (
     <div className="min-h-screen flex flex-col saltpan-grid text-slate-100">
@@ -554,6 +585,13 @@ export default function App() {
                 framePreviewLoading={framePreviewLoading}
                 onRequestFramePreview={handleRequestFramePreview}
                 jobResult={activeJobResult}
+                activeJob={activeJob}
+                completedJobs={completedMediaJobs}
+                compareJobAId={compareJobAId}
+                onCompareJobAChange={setCompareJobAId}
+                onComputeMetrics={handleComputeMetrics}
+                metricsLoadingJobId={metricsLoadingJobId}
+                metricsError={metricsError}
                 speed={options.speed}
                 isScrubbing={isScrubbing}
                 onTimeUpdate={setCurrentTime}
@@ -643,6 +681,8 @@ export default function App() {
                 onDeleteJob={handleDeleteJob}
                 onSelectAB={(job) => {
                   setActiveJobId(job.id);
+                  if (compareJobAId === job.id) setCompareJobAId(null);
+                  setMetricsError(null);
                   setViewMode('video-ab');
                 }}
               />

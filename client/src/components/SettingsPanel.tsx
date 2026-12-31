@@ -14,7 +14,7 @@ import {
   Switch,
   Divider,
 } from '@heroui/react';
-import { Sliders, Zap, Film, VolumeX, Volume2, Gauge, RotateCcw, Cpu } from 'lucide-react';
+import { Sliders, Zap, Film, VolumeX, Volume2, Gauge, RotateCcw, Cpu, Scissors, AlertTriangle } from 'lucide-react';
 import type {
   CompressOptions,
   CropAspectPreset,
@@ -27,10 +27,12 @@ import type {
 } from '../types';
 import {
   CODEC_CONTAINERS,
+  CODEC_CRF_CONFIG,
   estimateOutputBytes,
   estimateSourceAudioBitrateBps,
   estimateSourceAudioBytes,
   formatBytes,
+  remapCrfForCodec,
   resolveSourceVideoCodec,
 } from '../utils/format';
 import { TransformPanel } from './TransformPanel';
@@ -123,6 +125,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const effectiveDuration = Math.max(0.1, trimDuration / absSpeed);
   const isTrimmed = meta.duration > 0 && trimDuration < meta.duration - 0.5;
   const sourceCodecInfo = resolveSourceVideoCodec(meta.video?.codec);
+  const losslessBlockReasons: string[] = [];
+  if (options.crop && !isCropFullFrame(options.crop)) losslessBlockReasons.push('画面裁剪');
+  if ((options.masks || []).some((m) => m.enabled !== false && m.w > 0.002 && m.h > 0.002)) {
+    losslessBlockReasons.push('区域遮挡');
+  }
+  if (options.resolution !== 'original') losslessBlockReasons.push('分辨率缩放');
+  if (options.fps !== 'original') losslessBlockReasons.push('帧率限制');
+  if (Math.abs(currentSpeed - 1) > 0.001) losslessBlockReasons.push('倍速/倒放');
+  const losslessEligible = losslessBlockReasons.length === 0;
+  const isLosslessActive = Boolean(options.losslessCopy) && losslessEligible;
+
   const codecHwList = hwCapabilities?.codecs?.[options.codec]?.available || [];
   const hasHwForCodec = codecHwList.length > 0;
   const hwEnabled = options.hwAccel !== false;
@@ -133,11 +146,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   const codecItems = [
     ...ALL_CODECS.map((c) => {
-      const hasGpu = (hwCapabilities?.codecs?.[c.key]?.available?.length || 0) > 0;
+      const gpuList = hwCapabilities?.codecs?.[c.key]?.available || [];
+      const hasGpu = gpuList.length > 0;
+      const gpuNoBFrames = hasGpu && gpuList.every((item) => item.supportsBFrames === false);
       const isOrig = sourceCodecInfo.matchedCodec === c.key;
       const tags: string[] = [];
       if (isOrig) tags.push('原片');
-      if (hasGpu) tags.push('GPU');
+      if (hasGpu) tags.push(gpuNoBFrames ? 'GPU·无B帧' : 'GPU');
       return {
         key: c.key as string,
         label: tags.length > 0 ? `${c.label} · ${tags.join(' / ')}` : c.label,
@@ -165,31 +180,38 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     options.crop && !isCropFullFrame(options.crop)
       ? Math.max(0.05, Math.min(1, options.crop.w * options.crop.h))
       : 1;
-  const estBytes = estimateOutputBytes(
-    meta.size,
-    meta.duration,
-    effectiveDuration,
-    options.crf,
-    options.codec,
-    options.resolution,
-    meta.video?.height || 1080,
-    {
-      hasAudio,
-      muteAudio: options.muteAudio,
-      audioBitrateKbps: Number(options.audioBitrate) || 128,
-      origAudioBps,
-    },
-    cropAreaRatio,
-    {
-      sourceCodec: meta.video?.codec,
-      origFps: meta.video?.fps,
-      targetFps: options.fps,
-    }
-  );
+  const estBytes = isLosslessActive
+    ? Math.max(10_000, Math.round(segmentOrigBytes - (options.muteAudio && hasAudio ? origAudioBytes : 0)))
+    : estimateOutputBytes(
+        meta.size,
+        meta.duration,
+        effectiveDuration,
+        options.crf,
+        options.codec,
+        options.resolution,
+        meta.video?.height || 1080,
+        {
+          hasAudio,
+          muteAudio: options.muteAudio,
+          audioBitrateKbps: Number(options.audioBitrate) || 128,
+          origAudioBps,
+        },
+        cropAreaRatio,
+        {
+          sourceCodec: meta.video?.codec,
+          origFps: meta.video?.fps,
+          targetFps: options.fps,
+          isHardware: Boolean(activeHwEncoder),
+          hwVendor: activeHwEncoder?.vendor ?? null,
+          supportsBFrames: activeHwEncoder?.supportsBFrames ?? null,
+          preset: options.preset,
+        }
+      );
   const estDeltaPct =
     segmentOrigBytes > 0 ? Math.round(((estBytes - segmentOrigBytes) / segmentOrigBytes) * 100) : 0;
 
   const activePreset: PresetId = (() => {
+    if (isLosslessActive) return 'custom';
     for (const [id, cfg] of Object.entries(PRESETS)) {
       const match = Object.entries(cfg).every(
         ([k, v]) => options[k as keyof CompressOptions] === v
@@ -200,11 +222,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   })();
 
   const applyPreset = (id: Exclude<PresetId, 'custom'>) => {
-    onChange({ ...options, ...PRESETS[id] });
+    onChange({ ...options, ...PRESETS[id], losslessCopy: false });
   };
 
+  const crfCfg = CODEC_CRF_CONFIG[options.codec] || CODEC_CRF_CONFIG.h264;
   const crfLabel =
-    options.crf <= 18 ? '极高画质' : options.crf <= 24 ? '均衡画质' : options.crf <= 30 ? '高压缩率' : '极限体积';
+    options.crf <= crfCfg.highQualityMax
+      ? '极高画质'
+      : options.crf <= crfCfg.balancedMax
+        ? '均衡画质'
+        : options.crf <= crfCfg.compactMax
+          ? '高压缩率'
+          : '极限体积';
 
   return (
     <Card className="border border-white/10 bg-salt-900/80 backdrop-blur-md shadow-xl">
@@ -213,10 +242,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <Sliders className="h-4 w-4 text-sky-400" />
           <span className="text-[15px] font-semibold text-white">压制参数与预设</span>
         </div>
-        <Chip size="sm" variant="flat" color={activeHwEncoder ? 'success' : 'primary'} className="font-mono text-xs">
-          {options.codec.toUpperCase()}
-          {activeHwEncoder ? ` (${activeHwEncoder.vendor.toUpperCase()})` : ''} · {options.container.toUpperCase()} ·{' '}
-          {activeHwEncoder ? 'CQ' : 'CRF'} {options.crf}
+        <Chip
+          size="sm"
+          variant="flat"
+          color={isLosslessActive ? 'warning' : activeHwEncoder ? 'success' : 'primary'}
+          className="font-mono text-xs"
+        >
+          {isLosslessActive
+            ? '无损直出 · -c copy'
+            : `${options.codec.toUpperCase()}${activeHwEncoder ? ` (${activeHwEncoder.vendor.toUpperCase()})` : ''} · ${options.container.toUpperCase()} · ${activeHwEncoder ? 'CQ' : 'CRF'} ${options.crf}`}
         </Chip>
       </CardHeader>
 
@@ -254,6 +288,46 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
         <Divider className="bg-white/10" />
 
+        {/* Smart Stream Copy (Lossless Instant Trim) */}
+        <div
+          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition-colors ${
+            isLosslessActive
+              ? 'border-amber-400/40 bg-amber-500/10'
+              : 'border-white/10 bg-salt-950/60'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Scissors
+              className={`h-4 w-4 shrink-0 ${isLosslessActive ? 'text-amber-300' : 'text-slate-400'}`}
+            />
+            <div className="flex flex-col min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[13px] text-slate-200 truncate">无损极速直出</span>
+                {isLosslessActive && (
+                  <Chip size="sm" variant="flat" color="warning" className="h-4 px-1 text-[10px] font-mono">
+                    -c copy
+                  </Chip>
+                )}
+              </div>
+              <span className="text-[11px] text-slate-400 truncate">
+                {isLosslessActive
+                  ? '不重编码，秒级直出原画质（按关键帧对齐切分）'
+                  : !losslessEligible
+                    ? `已启用${losslessBlockReasons.slice(0, 2).join(' / ')}，需重编码`
+                    : '仅裁剪时长或静音时可用，1 秒内无损切分'}
+              </span>
+            </div>
+          </div>
+          <Switch
+            aria-label="启用无损极速直出"
+            size="sm"
+            color="warning"
+            isDisabled={!losslessEligible}
+            isSelected={isLosslessActive}
+            onValueChange={(val) => onChange({ ...options, losslessCopy: val })}
+          />
+        </div>
+
         {/* Codec & Container */}
         <div className="grid grid-cols-2 gap-3">
           <Select
@@ -261,6 +335,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             labelPlacement="outside-top"
             size="sm"
             variant="bordered"
+            isDisabled={isLosslessActive}
             selectedKeys={[options.codec]}
             disabledKeys={sourceCodecInfo.isSupported ? undefined : [UNSUPPORTED_SOURCE_CODEC_KEY]}
             onSelectionChange={(keys) => {
@@ -269,7 +344,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               const val = raw as VideoCodec;
               const allowed = CODEC_CONTAINERS[val];
               const nextContainer = allowed.includes(options.container) ? options.container : allowed[0];
-              onChange({ ...options, codec: val, container: nextContainer, hwEncoder: null });
+              const nextCrf = remapCrfForCodec(options.crf, options.codec, val);
+              onChange({ ...options, codec: val, container: nextContainer, crf: nextCrf, hwEncoder: null });
             }}
           >
             {codecItems.map((item) => (
@@ -292,6 +368,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             labelPlacement="outside-top"
             size="sm"
             variant="bordered"
+            isDisabled={isLosslessActive}
             selectedKeys={[options.container]}
             disabledKeys={ALL_CONTAINERS.filter((c) => !CODEC_CONTAINERS[options.codec].includes(c.key)).map(
               (c) => c.key
@@ -328,7 +405,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 {hwLoading
                   ? '正在探测本机 GPU 编码器…'
                   : activeHwEncoder
-                    ? `${activeHwEncoder.label} · ${activeHwEncoder.encoder}`
+                    ? `${activeHwEncoder.label} · ${activeHwEncoder.encoder}${activeHwEncoder.supportsBFrames === false ? ' (不支持 B 帧)' : ''}`
                     : !hwEnabled && hasHwForCodec
                       ? '已关闭 · 当前使用 CPU 软编'
                       : hwCapabilities?.hasAnyHardware && !hasHwForCodec
@@ -362,12 +439,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               aria-label="启用 GPU 硬件加速"
               size="sm"
               color="success"
-              isDisabled={hwLoading || !hwCapabilities?.hasAnyHardware}
-              isSelected={Boolean(hwCapabilities?.hasAnyHardware && hwEnabled)}
+              isDisabled={isLosslessActive || hwLoading || !hwCapabilities?.hasAnyHardware}
+              isSelected={Boolean(!isLosslessActive && hwCapabilities?.hasAnyHardware && hwEnabled)}
               onValueChange={(val) => onChange({ ...options, hwAccel: val })}
             />
           </div>
         </div>
+
+        {/* Warning when active GPU encoder lacks B-frame support (e.g. Pascal hevc_nvenc) */}
+        {!isLosslessActive && activeHwEncoder?.supportsBFrames === false && (
+          <div className="flex items-start justify-between gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[12px] leading-snug text-amber-200/95">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>
+                当前 GPU 编码器 <span className="font-mono">{activeHwEncoder.encoder}</span> 不支持 B 帧，相同 CQ 下体积可能显著偏大（甚至超过原片）。建议切换 CPU 软编，或将 CQ 调高至 28+。
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="flat"
+              color="warning"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              onPress={() => onChange({ ...options, hwAccel: false })}
+            >
+              切到 CPU
+            </Button>
+          </div>
+        )}
 
         {/* Speed Preset */}
         <Select
@@ -375,7 +473,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           labelPlacement="outside-top"
           size="sm"
           variant="bordered"
-          isDisabled={options.codec === 'vp9' && !activeHwEncoder}
+          isDisabled={isLosslessActive || (options.codec === 'vp9' && !activeHwEncoder)}
           selectedKeys={[options.preset]}
           onSelectionChange={(keys) => {
             const val = Array.from(keys)[0] as CompressOptions['preset'];
@@ -508,16 +606,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             aria-label="CRF Quality"
             size="sm"
             step={1}
-            minValue={14}
-            maxValue={36}
-            value={options.crf}
+            minValue={crfCfg.min}
+            maxValue={crfCfg.max}
+            value={Math.max(crfCfg.min, Math.min(crfCfg.max, options.crf))}
             color="primary"
+            isDisabled={isLosslessActive}
             onChange={(val) => onChange({ ...options, crf: Number(val) })}
           />
           <div className="flex justify-between text-[11px] text-slate-500">
-            <span>14 画质优先</span>
-            <span>23 甜点区</span>
-            <span>36 体积最小</span>
+            <span>{crfCfg.min} 画质优先</span>
+            <span>{crfCfg.sweetSpot} 甜点区</span>
+            <span>{crfCfg.max} 体积最小</span>
           </div>
         </div>
 
@@ -572,7 +671,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   ? '原片无音轨'
                   : options.muteAudio
                     ? '移除音轨 (静音)'
-                    : `保留音频 (${options.audioBitrate}k)`}
+                    : isLosslessActive
+                      ? '原音轨无损拷贝'
+                      : `保留音频 (${options.audioBitrate}k)`}
               </span>
               <span className="text-[11px] text-slate-400 truncate">
                 {hasAudio
@@ -584,7 +685,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {hasAudio && !options.muteAudio && (
+            {hasAudio && !options.muteAudio && !isLosslessActive && (
               <Select
                 aria-label="Audio Bitrate"
                 size="sm"
@@ -659,13 +760,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
 
         <Button
-          color="primary"
+          color={isLosslessActive ? 'warning' : 'primary'}
           size="lg"
           className="w-full font-semibold shadow-lg shadow-sky-500/20"
-          startContent={<Zap className="h-4 w-4" />}
+          startContent={isLosslessActive ? <Scissors className="h-4 w-4" /> : <Zap className="h-4 w-4" />}
           onPress={onStartCompress}
         >
-          {isRunning ? '加入并行压制队列' : '开始剪辑与压缩'}
+          {isRunning
+            ? '加入并行压制队列'
+            : isLosslessActive
+              ? '无损极速切分导出'
+              : '开始剪辑与压缩'}
         </Button>
       </CardBody>
     </Card>

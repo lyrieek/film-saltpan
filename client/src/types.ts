@@ -5,6 +5,10 @@ export interface VideoStreamMeta {
   fps: number;
   pixelFormat: string;
   bitrate: number;
+  colorRange?: string;
+  colorSpace?: string;
+  colorTransfer?: string;
+  colorPrimaries?: string;
 }
 
 export interface AudioStreamMeta {
@@ -57,6 +61,7 @@ export interface HwEncoderInfo {
   encoder: string;
   vendor: HwVendor;
   label: string;
+  supportsBFrames?: boolean | null;
 }
 
 export interface CodecHwCapability {
@@ -74,8 +79,16 @@ export interface EncoderCapabilities {
 export interface ResolvedEncoderInfo {
   encoder: string;
   isHardware: boolean;
-  vendor: HwVendor | 'cpu';
+  vendor: HwVendor | 'cpu' | 'copy';
   label: string;
+}
+
+export interface QualityMetrics {
+  ssim: number | null;
+  psnr: number | null;
+  psnrInfinite: boolean;
+  sampledDurationSec: number;
+  fullDurationSec: number;
 }
 
 export interface CropRect {
@@ -117,6 +130,7 @@ export interface CompressOptions {
   audioBitrate: '192' | '128' | '96';
   muteAudio: boolean;
   speed: number;
+  losslessCopy?: boolean;
   hwAccel?: boolean;
   hwEncoder?: string | null;
   crop?: CropRect | null;
@@ -144,6 +158,7 @@ export interface JobResult {
   bitrateChangePercent?: number | null;
   streamUrl: string;
   downloadUrl: string;
+  metrics?: QualityMetrics | null;
 }
 
 export interface JobRecord {

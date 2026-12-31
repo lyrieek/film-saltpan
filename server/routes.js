@@ -4,6 +4,7 @@ import { extname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import {
+  computeQualityMetrics,
   detectBlackBars,
   extractWaveform,
   findSegmentBoundary,
@@ -181,6 +182,7 @@ export async function registerApiRoutes(fastify) {
   const mediaStore = new Map();
   const uploadSessions = new Map();
   const pendingReverseAudio = new Map();
+  const pendingMetrics = new Map();
   const jobManager = new JobManager();
 
   // Pre-warm hardware encoder detection on startup (non-blocking)
@@ -188,7 +190,12 @@ export async function registerApiRoutes(fastify) {
     .then((caps) => {
       const summary = Object.entries(caps.codecs)
         .filter(([, c]) => c.available.length > 0)
-        .map(([k, c]) => `${k}: ${c.available.map((a) => a.encoder).join(',')}`)
+        .map(
+          ([k, c]) =>
+            `${k}: ${c.available
+              .map((a) => `${a.encoder}${a.supportsBFrames === false ? ' (no B-frames)' : ''}`)
+              .join(',')}`
+        )
         .join(' | ');
       if (summary) {
         console.log(`  [GPU] Detected hardware encoders -> ${summary}`);
@@ -382,7 +389,7 @@ export async function registerApiRoutes(fastify) {
     const bust = Date.now();
     return {
       originalUrl: `/api/media/${record.id}/preview-file/preview_a.png?t=${bust}`,
-      compressedUrl: `/api/media/${record.id}/preview-file/preview_b.jpg?t=${bust}`,
+      compressedUrl: `/api/media/${record.id}/preview-file/preview_b.png?t=${bust}`,
       timestamp,
     };
   });
@@ -398,7 +405,7 @@ export async function registerApiRoutes(fastify) {
     const record = mediaStore.get(req.params.id);
     if (!record) return reply.code(404).send({ error: 'Media not found' });
     const name = req.params.name;
-    if (name !== 'preview_a.png' && name !== 'preview_b.jpg') {
+    if (name !== 'preview_a.png' && name !== 'preview_b.png') {
       return reply.code(400).send({ error: 'Invalid preview file' });
     }
     const filePath = join(record.dir, name);
@@ -525,6 +532,46 @@ export async function registerApiRoutes(fastify) {
     const ok = await jobManager.removeJob(req.params.id);
     if (!ok) return reply.code(404).send({ error: 'Job not found' });
     return { ok: true };
+  });
+
+  fastify.post('/api/jobs/:id/metrics', async (req, reply) => {
+    const job = jobManager.getJob(req.params.id);
+    if (!job || job.status !== 'done' || !job.result || !existsSync(job.outputPath)) {
+      return reply.code(404).send({ error: 'Job output not ready for quality metrics' });
+    }
+    const force = Boolean(req.body?.force);
+    if (!force && job.result.metrics) {
+      return { metrics: job.result.metrics };
+    }
+
+    let task = pendingMetrics.get(job.id);
+    if (!task) {
+      task = computeQualityMetrics({
+        referencePath: job.record.inputPath,
+        distortedPath: job.outputPath,
+        options: job.options,
+        referenceMeta: job.record.meta,
+        distortedMeta: {
+          duration: job.result.duration,
+          video: job.result.video,
+        },
+      })
+        .then((metrics) => {
+          jobManager.setJobMetrics(job.id, metrics);
+          return metrics;
+        })
+        .finally(() => {
+          pendingMetrics.delete(job.id);
+        });
+      pendingMetrics.set(job.id, task);
+    }
+
+    try {
+      const metrics = await task;
+      return { metrics };
+    } catch (err) {
+      return reply.code(400).send({ error: err.message || '画质评分计算失败' });
+    }
   });
 
   fastify.get('/api/jobs/:id/stream', async (req, reply) => {

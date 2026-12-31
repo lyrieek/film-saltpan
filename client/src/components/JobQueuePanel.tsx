@@ -103,25 +103,35 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                       <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                     )}
                     <span className="text-[13px] font-medium text-white truncate">
-                      {job.options.codec.toUpperCase()} ·{' '}
-                      {(job.options.container || (job.options.codec === 'vp9' ? 'webm' : 'mp4')).toUpperCase()} ·{' '}
-                      {job.encoderInfo?.isHardware ? 'CQ' : 'CRF'} {job.options.crf}
-                      {job.options.resolution !== 'original' ? ` · ${job.options.resolution}p` : ''}
-                      {job.options.speed && job.options.speed !== 1
-                        ? job.options.speed < 0
-                          ? ` · 倒放 ${Math.abs(job.options.speed)}x`
-                          : ` · ${job.options.speed}x`
-                        : ''}
+                      {job.encoderInfo?.vendor === 'copy' || job.options.losslessCopy
+                        ? `无损直出 · ${(job.options.container || 'mp4').toUpperCase()}${job.options.muteAudio ? ' · 静音' : ''}`
+                        : `${job.options.codec.toUpperCase()} · ${(job.options.container || (job.options.codec === 'vp9' ? 'webm' : 'mp4')).toUpperCase()} · ${job.encoderInfo?.isHardware ? 'CQ' : 'CRF'} ${job.options.crf}${job.options.resolution !== 'original' ? ` · ${job.options.resolution}p` : ''}${
+                            job.options.speed && job.options.speed !== 1
+                              ? job.options.speed < 0
+                                ? ` · 倒放 ${Math.abs(job.options.speed)}x`
+                                : ` · ${job.options.speed}x`
+                              : ''
+                          }`}
                     </span>
                     {job.encoderInfo && (
                       <Chip
                         size="sm"
                         variant="flat"
-                        color={job.encoderInfo.isHardware ? 'success' : 'default'}
+                        color={
+                          job.encoderInfo.vendor === 'copy'
+                            ? 'warning'
+                            : job.encoderInfo.isHardware
+                              ? 'success'
+                              : 'default'
+                        }
                         className="h-5 px-1.5 text-[10px] font-mono shrink-0"
                         title={`${job.encoderInfo.label} (${job.encoderInfo.encoder})`}
                       >
-                        {job.encoderInfo.isHardware ? job.encoderInfo.vendor.toUpperCase() : 'CPU'}
+                        {job.encoderInfo.vendor === 'copy'
+                          ? 'COPY'
+                          : job.encoderInfo.isHardware
+                            ? job.encoderInfo.vendor.toUpperCase()
+                            : 'CPU'}
                       </Chip>
                     )}
                   </div>
@@ -201,6 +211,23 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                       >
                         同区间 {isSmaller ? `-${effPct}%` : `+${Math.abs(effPct)}%`}
                       </Chip>
+                      {job.result.metrics && (
+                        <Chip
+                          size="sm"
+                          color="secondary"
+                          variant="flat"
+                          className="h-5 text-[11px]"
+                          title={`抽样时长 ${job.result.metrics.sampledDurationSec}s / ${job.result.metrics.fullDurationSec}s`}
+                        >
+                          {job.result.metrics.ssim !== null ? `SSIM ${(job.result.metrics.ssim * 100).toFixed(2)}%` : ''}
+                          {job.result.metrics.ssim !== null && (job.result.metrics.psnr !== null || job.result.metrics.psnrInfinite) ? ' · ' : ''}
+                          {job.result.metrics.psnrInfinite
+                            ? 'PSNR ∞'
+                            : job.result.metrics.psnr !== null
+                              ? `${job.result.metrics.psnr} dB`
+                              : ''}
+                        </Chip>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Button

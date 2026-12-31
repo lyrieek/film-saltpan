@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Button, Chip, Popover, PopoverContent, PopoverTrigger, Slider, Tooltip } from '@heroui/react';
+import {
+  Button,
+  Chip,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Select,
+  SelectItem,
+  Slider,
+  Tooltip,
+} from '@heroui/react';
 import {
   Play,
   Pause,
@@ -14,12 +24,37 @@ import {
   Shield,
   Check,
   X,
+  ZoomIn,
+  Layers,
+  Gauge,
+  RotateCcw,
 } from 'lucide-react';
-import type { CropAspectPreset, CropRect, FrameABPreview, JobResult, MaskRegion, MediaRecord } from '../types';
+import type {
+  CropAspectPreset,
+  CropRect,
+  FrameABPreview,
+  JobRecord,
+  JobResult,
+  MaskRegion,
+  MediaRecord,
+} from '../types';
 import { formatBitrate, formatBytes, formatTimecode } from '../utils/format';
 import { isCropFullFrame, VideoTransformOverlay, type StageEditMode } from './VideoTransformOverlay';
 
 export type PlayerViewMode = 'original' | 'frame-ab' | 'video-ab';
+type ABCompareStyle = 'split' | 'diff';
+type ZoomLevel = 1 | 2 | 4 | 8;
+
+const ZOOM_LEVELS: ZoomLevel[] = [1, 2, 4, 8];
+
+function formatJobShortLabel(job: JobRecord): string {
+  if (job.encoderInfo?.vendor === 'copy' || job.options.losslessCopy) {
+    return `无损直出 · ${(job.options.container || 'mp4').toUpperCase()}`;
+  }
+  const encTag = job.encoderInfo?.isHardware ? ` ${job.encoderInfo.vendor.toUpperCase()}` : '';
+  const qTag = job.encoderInfo?.isHardware ? 'CQ' : 'CRF';
+  return `${job.options.codec.toUpperCase()}${encTag} ${qTag}${job.options.crf}`;
+}
 
 const NoHonkingIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
   <svg
@@ -49,6 +84,13 @@ interface ABPlayerProps {
   framePreviewLoading: boolean;
   onRequestFramePreview: () => void;
   jobResult: JobResult | null;
+  activeJob?: JobRecord | null;
+  completedJobs?: JobRecord[];
+  compareJobAId?: string | null;
+  onCompareJobAChange?: (id: string | null) => void;
+  onComputeMetrics?: (jobId: string) => void;
+  metricsLoadingJobId?: string | null;
+  metricsError?: string | null;
   speed?: number;
   isScrubbing?: boolean;
   onTimeUpdate: (time: number) => void;
@@ -81,6 +123,13 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
   framePreviewLoading,
   onRequestFramePreview,
   jobResult,
+  activeJob = null,
+  completedJobs = [],
+  compareJobAId = null,
+  onCompareJobAChange,
+  onComputeMetrics,
+  metricsLoadingJobId = null,
+  metricsError = null,
   speed = 1,
   isScrubbing = false,
   onTimeUpdate,
@@ -102,11 +151,13 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
   onCreateMask,
 }) => {
   const compressedRef = useRef<HTMLVideoElement | null>(null);
+  const compareARef = useRef<HTMLVideoElement | null>(null);
   const reverseAudioRef = useRef<HTMLAudioElement | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const wasPlayingBeforeScrubRef = useRef(false);
   const prevScrubbingRef = useRef(false);
   const freePlayRef = useRef(false);
+  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number; moved: boolean } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopRange, setLoopRange] = useState(false);
@@ -116,6 +167,47 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
   const [splitPct, setSplitPct] = useState(50);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
+  const [abCompareStyle, setAbCompareStyle] = useState<ABCompareStyle>('split');
+  const [diffBoost, setDiffBoost] = useState(true);
+  const [zoom, setZoom] = useState<ZoomLevel>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+
+  const compareJobA =
+    viewMode === 'video-ab' && compareJobAId && compareJobAId !== activeJob?.id
+      ? completedJobs.find((j) => j.id === compareJobAId && j.result) || null
+      : null;
+  const isJobVsJob = Boolean(viewMode === 'video-ab' && compareJobA?.result);
+  const abAnchorStart = activeJob?.options.startTime ?? startTime;
+  const otherCompletedJobs = completedJobs.filter((j) => j.id !== activeJob?.id && j.result);
+  const isABMode = viewMode === 'video-ab' || (viewMode === 'frame-ab' && Boolean(framePreview));
+
+  // Reset zoom/pan when entering crop/mask edit mode or switching media
+  useEffect(() => {
+    if (editMode !== 'none') {
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+    }
+  }, [editMode, media.id]);
+
+  const clampPan = (nx: number, ny: number, z: number) => {
+    if (z <= 1 || !stageSize) return { x: 0, y: 0 };
+    const maxX = ((z - 1) * stageSize.width) / 2;
+    const maxY = ((z - 1) * stageSize.height) / 2;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nx)),
+      y: Math.max(-maxY, Math.min(maxY, ny)),
+    };
+  };
+
+  const handleSetZoom = (nextZoom: ZoomLevel) => {
+    setZoom(nextZoom);
+    if (nextZoom === 1) {
+      setPan({ x: 0, y: 0 });
+    } else {
+      setPan((prev) => clampPan(prev.x, prev.y, nextZoom));
+    }
+  };
 
   useEffect(() => {
     const el = stageRef.current;
@@ -133,11 +225,32 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
 
   const isReversePreview = speed < 0 && viewMode === 'original';
 
-  // Sync play/pause between Original and Compressed in video-ab mode, or drive reverse preview
+  // Sync play/pause between Original/JobA and Compressed in video-ab mode, or drive reverse preview
   const togglePlay = () => {
     const vA = videoRef.current;
+    const vJobA = compareARef.current;
     const vB = compressedRef.current;
     if (!vA || viewMode === 'frame-ab') return;
+
+    if (isJobVsJob && vJobA && vB) {
+      vA.pause();
+      if (vB.paused) {
+        freePlayRef.current = false;
+        if (vB.ended) {
+          vB.currentTime = 0;
+          vJobA.currentTime = 0;
+        } else {
+          vJobA.currentTime = vB.currentTime;
+        }
+        Promise.all([vJobA.play(), vB.play()]).catch(() => {});
+        setIsPlaying(true);
+      } else {
+        vJobA.pause();
+        vB.pause();
+        setIsPlaying(false);
+      }
+      return;
+    }
 
     if (isReversePreview) {
       const audio = reverseAudioRef.current;
@@ -168,10 +281,10 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
 
     if (vA.paused) {
       if (viewMode === 'video-ab' && vB) {
-        // Align original to startTime + vB.currentTime
+        // Align original to abAnchorStart + vB.currentTime
         freePlayRef.current = false;
         if (vB.ended) vB.currentTime = 0;
-        vA.currentTime = startTime + vB.currentTime;
+        vA.currentTime = abAnchorStart + vB.currentTime;
         Promise.all([vA.play(), vB.play()]).catch(() => {});
       } else {
         const inRange = vA.currentTime >= startTime - 0.08 && vA.currentTime <= endTime + 0.08;
@@ -186,6 +299,7 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
     } else {
       vA.pause();
       if (vB) vB.pause();
+      if (vJobA) vJobA.pause();
       setIsPlaying(false);
     }
   };
@@ -278,12 +392,13 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
     }
   }, [speed, videoRef, media.streamUrl, isReversePreview, isPlaying, viewMode]);
 
-  // Sync volume level across original, compressed, and reverse audio elements
+  // Sync volume level across original, compressed, compareA, and reverse audio elements
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = volume;
     if (compressedRef.current) compressedRef.current.volume = volume;
+    if (compareARef.current) compareARef.current.volume = volume;
     if (reverseAudioRef.current) reverseAudioRef.current.volume = volume;
-  }, [volume, videoRef, viewMode, jobResult, reverseAudioUrl]);
+  }, [volume, videoRef, viewMode, jobResult, compareJobA, reverseAudioUrl]);
 
   // Debounce reverse audio preview URL generation when speed < 0 in original preview
   useEffect(() => {
@@ -405,18 +520,35 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
     reverseAudioUrl,
   ]);
 
-  // Keep compressed video synced when user seeks in video-ab mode
+  // Keep compressed video (and compareJobA when in B1 vs B2 mode) synced when user seeks in video-ab mode
   useEffect(() => {
     if (viewMode !== 'video-ab') return;
-    const vA = videoRef.current;
     const vB = compressedRef.current;
-    if (!vA || !vB) return;
+    const vJobA = compareARef.current;
+    if (!vB) return;
 
-    const targetB = Math.max(0, Math.min(jobResult?.duration || 0, currentTime - startTime));
+    const targetB = Math.max(0, Math.min(jobResult?.duration || 0, currentTime - abAnchorStart));
     if (Math.abs(vB.currentTime - targetB) > 0.12) {
       vB.currentTime = targetB;
     }
-  }, [currentTime, viewMode, startTime, jobResult]);
+    if (isJobVsJob && vJobA && compareJobA?.result) {
+      const targetA = Math.max(0, Math.min(compareJobA.result.duration || 0, currentTime - abAnchorStart));
+      if (Math.abs(vJobA.currentTime - targetA) > 0.12) {
+        vJobA.currentTime = targetA;
+      }
+    }
+  }, [currentTime, viewMode, abAnchorStart, jobResult, isJobVsJob, compareJobA]);
+
+  // Pause videos cleanly when switching compareJobA source
+  useEffect(() => {
+    const vA = videoRef.current;
+    const vB = compressedRef.current;
+    const vJobA = compareARef.current;
+    if (vA && !vA.paused) vA.pause();
+    if (vB && !vB.paused) vB.pause();
+    if (vJobA && !vJobA.paused) vJobA.pause();
+    setIsPlaying(false);
+  }, [compareJobAId, activeJob?.id]);
 
   const updateSplitFromPointer = (clientX: number) => {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -534,14 +666,191 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
         </div>
       </div>
 
+      {/* A/B Inspection Toolbar (Zoom Loupe, Diff Heatmap, B1 vs B2, SSIM/PSNR Metrics) */}
+      {isABMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-1.5 bg-salt-950/75 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Split vs Difference mode */}
+            <div className="flex items-center rounded-lg bg-white/5 p-0.5 border border-white/10">
+              <Button
+                size="sm"
+                variant={abCompareStyle === 'split' ? 'solid' : 'light'}
+                color={abCompareStyle === 'split' ? 'primary' : 'default'}
+                className="h-6 min-w-0 px-2 text-[11px]"
+                startContent={<SplitSquareHorizontal className="h-3 w-3" />}
+                onPress={() => setAbCompareStyle('split')}
+              >
+                拉帘
+              </Button>
+              <Button
+                size="sm"
+                variant={abCompareStyle === 'diff' ? 'solid' : 'light'}
+                color={abCompareStyle === 'diff' ? 'secondary' : 'default'}
+                className="h-6 min-w-0 px-2 text-[11px]"
+                startContent={<Layers className="h-3 w-3" />}
+                onPress={() => setAbCompareStyle('diff')}
+              >
+                差值热力
+              </Button>
+            </div>
+
+            {abCompareStyle === 'diff' && (
+              <Button
+                size="sm"
+                variant={diffBoost ? 'flat' : 'light'}
+                color={diffBoost ? 'warning' : 'default'}
+                className="h-6 min-w-0 px-2 text-[11px] font-mono"
+                onPress={() => setDiffBoost((v) => !v)}
+              >
+                {diffBoost ? '4x 差异放大: 开' : '4x 差异放大: 关'}
+              </Button>
+            )}
+
+            {/* Synchronized Pixel Zoom Loupe */}
+            <div className="flex items-center gap-1 rounded-lg bg-white/5 p-0.5 border border-white/10">
+              <ZoomIn className="h-3 w-3 text-slate-400 ml-1.5 mr-0.5" />
+              {ZOOM_LEVELS.map((lvl) => (
+                <Button
+                  key={lvl}
+                  size="sm"
+                  variant={zoom === lvl ? 'solid' : 'light'}
+                  color={zoom === lvl ? 'primary' : 'default'}
+                  className="h-6 min-w-0 px-2 text-[11px] font-mono"
+                  onPress={() => handleSetZoom(lvl)}
+                >
+                  {lvl}x
+                </Button>
+              ))}
+              {zoom > 1 && (
+                <Tooltip content="重置缩放与平移">
+                  <Button
+                    size="sm"
+                    isIconOnly
+                    aria-label="重置缩放"
+                    variant="light"
+                    className="h-6 w-6 min-w-0 text-slate-400 hover:text-white"
+                    onPress={() => handleSetZoom(1)}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </Button>
+                </Tooltip>
+              )}
+            </div>
+
+            {/* B1 vs B2 selector when multiple completed jobs exist */}
+            {viewMode === 'video-ab' && otherCompletedJobs.length > 0 && onCompareJobAChange && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-400">A 侧:</span>
+                <Select
+                  aria-label="选择 A 侧对比源"
+                  size="sm"
+                  variant="bordered"
+                  className="w-44"
+                  classNames={{ trigger: 'h-6 min-h-6 py-0', value: 'text-[11px] font-mono' }}
+                  selectedKeys={[compareJobA ? compareJobA.id : '__original__']}
+                  onSelectionChange={(keys) => {
+                    const val = Array.from(keys)[0] as string;
+                    if (!val || val === '__original__') onCompareJobAChange(null);
+                    else onCompareJobAChange(val);
+                  }}
+                >
+                  {[
+                    <SelectItem key="__original__" textValue="原片 (Original)">
+                      原片 (Original)
+                    </SelectItem>,
+                    ...otherCompletedJobs.map((j) => (
+                      <SelectItem
+                        key={j.id}
+                        textValue={`${formatJobShortLabel(j)} · ${formatBytes(j.result?.outputSize || 0)}`}
+                      >
+                        {formatJobShortLabel(j)} · {formatBytes(j.result?.outputSize || 0)}
+                      </SelectItem>
+                    )),
+                  ]}
+                </Select>
+              </div>
+            )}
+          </div>
+
+          {/* Objective SSIM / PSNR Metrics */}
+          {viewMode === 'video-ab' && activeJob && !isJobVsJob && onComputeMetrics && (
+            <div className="flex items-center gap-2">
+              {jobResult?.metrics ? (
+                <Tooltip
+                  content={`抽样区间 ${jobResult.metrics.sampledDurationSec}s / ${jobResult.metrics.fullDurationSec}s · SSIM 越接近 100% 越保真，PSNR > 40 dB 通常肉眼无损`}
+                >
+                  <Chip size="sm" variant="flat" color="secondary" className="h-6 font-mono text-[11px]">
+                    {jobResult.metrics.ssim !== null ? `SSIM ${(jobResult.metrics.ssim * 100).toFixed(2)}%` : ''}
+                    {jobResult.metrics.ssim !== null &&
+                    (jobResult.metrics.psnr !== null || jobResult.metrics.psnrInfinite)
+                      ? ' · '
+                      : ''}
+                    {jobResult.metrics.psnrInfinite
+                      ? 'PSNR ∞ (无损)'
+                      : jobResult.metrics.psnr !== null
+                        ? `PSNR ${jobResult.metrics.psnr} dB`
+                        : ''}
+                  </Chip>
+                </Tooltip>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  color="secondary"
+                  className="h-6 text-[11px] font-mono"
+                  isLoading={metricsLoadingJobId === activeJob.id}
+                  startContent={metricsLoadingJobId !== activeJob.id && <Gauge className="h-3 w-3" />}
+                  onPress={() => onComputeMetrics(activeJob.id)}
+                >
+                  计算 SSIM / PSNR
+                </Button>
+              )}
+              {metricsError && <span className="text-[11px] text-rose-400">{metricsError}</span>}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Video / Split-Screen Stage */}
       <div
         ref={stageRef}
-        onPointerMove={(e) => {
-          if (draggingSplit) updateSplitFromPointer(e.clientX);
+        onPointerDown={(e) => {
+          if (zoom > 1 && editMode === 'none' && !draggingSplit) {
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            panDragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              origPanX: pan.x,
+              origPanY: pan.y,
+              moved: false,
+            };
+            setIsPanning(true);
+          }
         }}
-        onPointerUp={() => setDraggingSplit(false)}
-        className="relative aspect-video w-full bg-black flex items-center justify-center overflow-hidden select-none"
+        onPointerMove={(e) => {
+          if (draggingSplit) {
+            updateSplitFromPointer(e.clientX);
+            return;
+          }
+          if (panDragRef.current && zoom > 1) {
+            const dx = e.clientX - panDragRef.current.startX;
+            const dy = e.clientY - panDragRef.current.startY;
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+              panDragRef.current.moved = true;
+            }
+            setPan(clampPan(panDragRef.current.origPanX + dx, panDragRef.current.origPanY + dy, zoom));
+          }
+        }}
+        onPointerUp={() => {
+          setDraggingSplit(false);
+          if (panDragRef.current) {
+            panDragRef.current = null;
+            setIsPanning(false);
+          }
+        }}
+        className={`relative aspect-video w-full bg-black flex items-center justify-center overflow-hidden select-none ${
+          zoom > 1 && editMode === 'none' ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+        }`}
       >
         {/* Hidden low-bitrate reverse audio preview track */}
         <audio
@@ -562,84 +871,191 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
           className="hidden"
         />
 
-        {/* Original Video (always mounted for smooth timeline scrubbing; clipped when crop is saved) */}
-        {(() => {
-          const vw = media.meta.video?.width || 0;
-          const vh = media.meta.video?.height || 0;
-          const applyCropPreview =
-            editMode !== 'crop' &&
-            Boolean(crop) &&
-            !isCropFullFrame(crop) &&
-            stageSize !== null &&
-            vw > 0 &&
-            vh > 0;
-
-          let wrapperStyle: React.CSSProperties | undefined;
-          let innerVideoStyle: React.CSSProperties | undefined;
-
-          if (applyCropPreview && crop && stageSize) {
-            const { width: cw, height: ch } = stageSize;
-            const croppedAspect = (crop.w * vw) / Math.max(1, crop.h * vh);
-            const containerAspect = cw / ch;
-            let boxW = cw;
-            let boxH = ch;
-            let boxLeft = 0;
-            let boxTop = 0;
-            if (croppedAspect > containerAspect) {
-              boxW = cw;
-              boxH = cw / croppedAspect;
-              boxTop = (ch - boxH) / 2;
-            } else {
-              boxH = ch;
-              boxW = ch * croppedAspect;
-              boxLeft = (cw - boxW) / 2;
-            }
-            const fullW = boxW / crop.w;
-            const fullH = boxH / crop.h;
-            wrapperStyle = {
-              position: 'absolute',
-              left: boxLeft,
-              top: boxTop,
-              width: boxW,
-              height: boxH,
-              overflow: 'hidden',
-            };
-            innerVideoStyle = {
-              position: 'absolute',
-              left: -crop.x * fullW,
-              top: -crop.y * fullH,
-              width: fullW,
-              height: fullH,
-              maxWidth: 'none',
-              maxHeight: 'none',
-            };
+        {/* Shared A/B Viewport Container (enables exact diff blending + synchronized pixel zoom) */}
+        <div
+          className="absolute inset-0 overflow-hidden"
+          style={
+            isABMode && abCompareStyle === 'diff'
+              ? {
+                  isolation: 'isolate',
+                  filter: diffBoost ? 'brightness(4) contrast(2.2)' : undefined,
+                }
+              : undefined
           }
+        >
+          {/* Layer A Wrapper */}
+          <div className="absolute inset-0 overflow-hidden">
+            <div
+              className="relative h-full w-full flex items-center justify-center"
+              style={
+                zoom > 1 && editMode === 'none'
+                  ? {
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      transformOrigin: 'center center',
+                    }
+                  : undefined
+              }
+            >
+              {/* Original Video (always mounted for smooth timeline scrubbing; crop-aligned in original & video-ab modes) */}
+              {(() => {
+                const vw = media.meta.video?.width || 0;
+                const vh = media.meta.video?.height || 0;
+                const effectiveCrop = viewMode === 'video-ab' ? (activeJob?.options.crop ?? crop) : crop;
+                const applyCropPreview =
+                  editMode !== 'crop' &&
+                  !isJobVsJob &&
+                  Boolean(effectiveCrop) &&
+                  !isCropFullFrame(effectiveCrop) &&
+                  stageSize !== null &&
+                  vw > 0 &&
+                  vh > 0;
 
-          const videoEl = (
-            <video
-              ref={videoRef}
-              src={media.streamUrl}
-              muted={muted || viewMode === 'video-ab'}
-              playsInline
-              onTimeUpdate={handleTimeUpdate}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => {
-                if (!isReversePreview) setIsPlaying(false);
-              }}
-              onEnded={() => {
-                freePlayRef.current = false;
-                setIsPlaying(false);
-              }}
-              onClick={editMode === 'none' ? togglePlay : undefined}
-              style={innerVideoStyle}
-              className={`${applyCropPreview ? '' : 'h-full w-full object-contain'} ${
-                editMode === 'none' ? 'cursor-pointer' : ''
-              } ${viewMode === 'frame-ab' ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
-            />
-          );
+                let wrapperStyle: React.CSSProperties | undefined;
+                let innerVideoStyle: React.CSSProperties | undefined;
 
-          return applyCropPreview ? <div style={wrapperStyle}>{videoEl}</div> : videoEl;
-        })()}
+                if (applyCropPreview && effectiveCrop && stageSize) {
+                  const { width: cw, height: ch } = stageSize;
+                  const croppedAspect = (effectiveCrop.w * vw) / Math.max(1, effectiveCrop.h * vh);
+                  const containerAspect = cw / ch;
+                  let boxW = cw;
+                  let boxH = ch;
+                  let boxLeft = 0;
+                  let boxTop = 0;
+                  if (croppedAspect > containerAspect) {
+                    boxW = cw;
+                    boxH = cw / croppedAspect;
+                    boxTop = (ch - boxH) / 2;
+                  } else {
+                    boxH = ch;
+                    boxW = ch * croppedAspect;
+                    boxLeft = (cw - boxW) / 2;
+                  }
+                  const fullW = boxW / effectiveCrop.w;
+                  const fullH = boxH / effectiveCrop.h;
+                  wrapperStyle = {
+                    position: 'absolute',
+                    left: boxLeft,
+                    top: boxTop,
+                    width: boxW,
+                    height: boxH,
+                    overflow: 'hidden',
+                  };
+                  innerVideoStyle = {
+                    position: 'absolute',
+                    left: -effectiveCrop.x * fullW,
+                    top: -effectiveCrop.y * fullH,
+                    width: fullW,
+                    height: fullH,
+                    maxWidth: 'none',
+                    maxHeight: 'none',
+                  };
+                }
+
+                const hideOriginalVideo = viewMode === 'frame-ab' || isJobVsJob;
+                const videoEl = (
+                  <video
+                    ref={videoRef}
+                    src={media.streamUrl}
+                    muted={muted || viewMode === 'video-ab'}
+                    playsInline
+                    onTimeUpdate={isJobVsJob ? undefined : handleTimeUpdate}
+                    onPlay={() => {
+                      if (!isJobVsJob) setIsPlaying(true);
+                    }}
+                    onPause={() => {
+                      if (!isReversePreview && !isJobVsJob) setIsPlaying(false);
+                    }}
+                    onEnded={() => {
+                      if (!isJobVsJob) {
+                        freePlayRef.current = false;
+                        setIsPlaying(false);
+                      }
+                    }}
+                    onClick={editMode === 'none' && zoom === 1 ? togglePlay : undefined}
+                    style={innerVideoStyle}
+                    className={`${applyCropPreview ? '' : 'h-full w-full object-contain'} ${
+                      editMode === 'none' && zoom === 1 ? 'cursor-pointer' : ''
+                    } ${hideOriginalVideo ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+                  />
+                );
+
+                return applyCropPreview ? <div style={wrapperStyle}>{videoEl}</div> : videoEl;
+              })()}
+
+              {/* Job A Video Layer (for B1 vs B2 comparison) */}
+              {isJobVsJob && compareJobA?.result && (
+                <video
+                  ref={compareARef}
+                  src={compareJobA.result.streamUrl}
+                  muted
+                  playsInline
+                  loop={loopRange}
+                  onTimeUpdate={() => {
+                    const vJobA = compareARef.current;
+                    if (vJobA) onTimeUpdate(abAnchorStart + vJobA.currentTime);
+                  }}
+                  onEnded={() => setIsPlaying(false)}
+                  onClick={zoom === 1 ? togglePlay : undefined}
+                  className={`absolute inset-0 h-full w-full object-contain ${zoom === 1 ? 'cursor-pointer' : ''}`}
+                />
+              )}
+
+              {/* Instant Frame A Image */}
+              {viewMode === 'frame-ab' && framePreview && (
+                <img
+                  src={framePreview.originalUrl}
+                  alt="Original Frame A"
+                  className="absolute inset-0 h-full w-full object-contain"
+                  draggable={false}
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Layer B Wrapper (clipped on untransformed stage coordinates so split seam matches 100% at any zoom!) */}
+          {(viewMode === 'video-ab' && jobResult) || (viewMode === 'frame-ab' && framePreview) ? (
+            <div
+              className="absolute inset-0 overflow-hidden"
+              style={
+                abCompareStyle === 'diff'
+                  ? { mixBlendMode: 'difference' }
+                  : { clipPath: `inset(0 0 0 ${splitPct}%)` }
+              }
+            >
+              <div
+                className="relative h-full w-full flex items-center justify-center"
+                style={
+                  zoom > 1 && editMode === 'none'
+                    ? {
+                        transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                        transformOrigin: 'center center',
+                      }
+                    : undefined
+                }
+              >
+                {viewMode === 'video-ab' && jobResult && (
+                  <video
+                    ref={compressedRef}
+                    src={jobResult.streamUrl}
+                    muted={muted}
+                    playsInline
+                    loop={loopRange}
+                    onClick={zoom === 1 ? togglePlay : undefined}
+                    className={`absolute inset-0 h-full w-full object-contain ${zoom === 1 ? 'cursor-pointer' : ''}`}
+                  />
+                )}
+                {viewMode === 'frame-ab' && framePreview && (
+                  <img
+                    src={framePreview.compressedUrl}
+                    alt="Compressed Frame B"
+                    className="absolute inset-0 h-full w-full object-contain"
+                    draggable={false}
+                  />
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
 
         {viewMode === 'original' && onDraftCropChange && onMasksChange && onSelectMask && onCreateMask && (
           <VideoTransformOverlay
@@ -660,64 +1076,45 @@ export const ABPlayer: React.FC<ABPlayerProps> = ({
           />
         )}
 
-        {/* Compressed Video Overlay (clipped right side in video-ab mode) */}
-        {viewMode === 'video-ab' && jobResult && (
-          <video
-            ref={compressedRef}
-            src={jobResult.streamUrl}
-            muted={muted}
-            playsInline
-            loop={loopRange}
-            onClick={togglePlay}
-            style={{ clipPath: `inset(0 0 0 ${splitPct}%)` }}
-            className="absolute inset-0 h-full w-full object-contain cursor-pointer"
-          />
-        )}
-
-        {/* Instant Frame A/B Overlay */}
-        {viewMode === 'frame-ab' && framePreview && (
-          <>
-            <img
-              src={framePreview.originalUrl}
-              alt="Original Frame A"
-              className="absolute inset-0 h-full w-full object-contain"
-              draggable={false}
-            />
-            <img
-              src={framePreview.compressedUrl}
-              alt="Compressed Frame B"
-              style={{ clipPath: `inset(0 0 0 ${splitPct}%)` }}
-              className="absolute inset-0 h-full w-full object-contain"
-              draggable={false}
-            />
-          </>
-        )}
-
         {/* Split-Screen Wipe Handle & A/B Badges */}
-        {(viewMode === 'video-ab' || (viewMode === 'frame-ab' && framePreview)) && (
+        {isABMode && (
           <>
             <div className="pointer-events-none absolute top-3 left-3 z-20 rounded-md bg-black/70 backdrop-blur px-2.5 py-1 text-xs font-mono text-sky-300 border border-sky-400/30">
-              A · 原画 ({formatBitrate(media.meta.bitrate)})
+              {isJobVsJob && compareJobA?.result
+                ? `A · ${formatJobShortLabel(compareJobA)} (${formatBitrate(compareJobA.result.bitrate)})`
+                : `A · 原画 (${formatBitrate(media.meta.bitrate)})`}
             </div>
             <div className="pointer-events-none absolute top-3 right-3 z-20 rounded-md bg-black/70 backdrop-blur px-2.5 py-1 text-xs font-mono text-emerald-300 border border-emerald-400/30">
-              B · 压缩后 {jobResult ? `(${formatBitrate(jobResult.bitrate)})` : '(当前参数预检)'}
+              {abCompareStyle === 'diff'
+                ? `差值热力图 · 越暗越接近原画${diffBoost ? ' (4x)' : ''}`
+                : `B · ${activeJob && viewMode === 'video-ab' ? formatJobShortLabel(activeJob) : '压缩后'} ${
+                    jobResult && viewMode === 'video-ab' ? `(${formatBitrate(jobResult.bitrate)})` : '(当前参数预检)'
+                  }`}
             </div>
 
-            <div
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                setDraggingSplit(true);
-                updateSplitFromPointer(e.clientX);
-              }}
-              style={{ left: `${splitPct}%` }}
-              className="absolute inset-y-0 z-30 -ml-3 w-6 cursor-ew-resize flex items-center justify-center touch-none"
-            >
-              <div className="h-full w-[2px] bg-white/90 shadow-[0_0_12px_rgba(255,255,255,0.85)]" />
-              <div className="absolute h-9 w-9 rounded-full bg-salt-950/90 border-2 border-white flex items-center justify-center shadow-xl">
-                <SplitSquareHorizontal className="h-4 w-4 text-white" />
+            {zoom > 1 && (
+              <div className="pointer-events-none absolute bottom-3 left-3 z-20 rounded-md bg-black/70 backdrop-blur px-2 py-0.5 text-[11px] font-mono text-amber-300 border border-amber-400/30">
+                放大 {zoom}x · 拖拽画面平移
               </div>
-            </div>
+            )}
+
+            {abCompareStyle === 'split' && (
+              <div
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                  setDraggingSplit(true);
+                  updateSplitFromPointer(e.clientX);
+                }}
+                style={{ left: `${splitPct}%` }}
+                className="absolute inset-y-0 z-30 -ml-3 w-6 cursor-ew-resize flex items-center justify-center touch-none"
+              >
+                <div className="h-full w-[2px] bg-white/90 shadow-[0_0_12px_rgba(255,255,255,0.85)]" />
+                <div className="absolute h-9 w-9 rounded-full bg-salt-950/90 border-2 border-white flex items-center justify-center shadow-xl">
+                  <SplitSquareHorizontal className="h-4 w-4 text-white" />
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

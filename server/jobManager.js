@@ -2,7 +2,13 @@ import os from 'node:os';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { getCachedHardwareCapabilities, probeMedia, resolveEffectiveEncoder, runCompressJob } from './ffmpeg.js';
+import {
+  getCachedHardwareCapabilities,
+  isLosslessCopyEligible,
+  probeMedia,
+  resolveEffectiveEncoder,
+  runCompressJob,
+} from './ffmpeg.js';
 
 export class JobManager {
   constructor() {
@@ -106,16 +112,34 @@ export class JobManager {
       av1: ['mp4', 'webm', 'mkv'],
     };
     const codec = options.codec || 'h264';
-    const validForCodec = allowedContainers[codec] || allowedContainers.h264;
-    const container = validForCodec.includes(options.container) ? options.container : validForCodec[0];
-    const outExt = `.${container}`;
-    const encoderInfo = resolveEffectiveEncoder(
-      codec,
-      Boolean(options.hwAccel),
-      options.hwEncoder || null,
-      capabilities || getCachedHardwareCapabilities()
-    );
-    const normalizedOptions = { ...options, codec, container };
+    const useLosslessCopy =
+      Boolean(options.losslessCopy) && isLosslessCopyEligible(options, record.meta?.video);
+
+    let container;
+    let outExt;
+    let encoderInfo;
+    if (useLosslessCopy) {
+      const srcExt = (record.ext || '.mp4').toLowerCase();
+      outExt = ['.mp4', '.mkv', '.mov', '.webm'].includes(srcExt) ? srcExt : '.mkv';
+      container = outExt.slice(1);
+      encoderInfo = {
+        encoder: 'copy',
+        isHardware: false,
+        vendor: 'copy',
+        label: '无损直出 (Stream Copy)',
+      };
+    } else {
+      const validForCodec = allowedContainers[codec] || allowedContainers.h264;
+      container = validForCodec.includes(options.container) ? options.container : validForCodec[0];
+      outExt = `.${container}`;
+      encoderInfo = resolveEffectiveEncoder(
+        codec,
+        Boolean(options.hwAccel),
+        options.hwEncoder || null,
+        capabilities || getCachedHardwareCapabilities()
+      );
+    }
+    const normalizedOptions = { ...options, codec, container, losslessCopy: useLosslessCopy };
     const outputPath = join(record.dir, `output_${jobId}${outExt}`);
     const baseName = record.filename.replace(/\.[^.]+$/, '');
     const outputFilename = `${baseName}_saltpan_${jobId.slice(0, 4)}${outExt}`;
@@ -253,6 +277,14 @@ export class JobManager {
         this.pump();
       },
     });
+  }
+
+  setJobMetrics(id, metrics) {
+    const job = this.jobs.get(id);
+    if (!job || !job.result) return null;
+    job.result = { ...job.result, metrics };
+    this.emitGlobal('job_updated', this.serializeJob(job));
+    return job.result.metrics;
   }
 
   async cancelJob(id) {
